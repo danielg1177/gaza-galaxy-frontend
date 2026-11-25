@@ -18,7 +18,7 @@ import { showAlert, showConfirm } from '../utils/webAlert';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import type { RootStackParamList } from '../../App';
 import { APP_NAME_UPPER, DEFAULT_PLAYER_NAME } from '../constants/app';
-import { GALAXY_SHAPES, isGalaxyShape, type FlexibleMovementMode, type GalaxyShape, type MapSize, type PlanetMultiplierMode, type VisibilityMode } from '../game/types';
+import { GALAXY_SHAPES, isGalaxyShape, isTotalAnnihilation, type FlexibleMovementMode, type GalaxyShape, type GameType, type MapSize, type PlanetMultiplierMode, type VisibilityMode } from '../game/types';
 import { getFriendRequests, getFriends, type Friend } from '../services/friendsService';
 import { ConversationModal } from '../components/ConversationModal';
 import { EditGameNameModal } from '../components/EditGameNameModal';
@@ -47,10 +47,12 @@ import {
   resolveGalaxyShape,
   resolveMapSize,
   resolveFlexibleMovement,
+  resolveGameType,
   resolvePlanetMultipliers,
   resolveVisibility,
 } from '../services/playAgain';
 import { useAuthStore } from '../store/authStore';
+import { isLocalDevEnvironment } from '../game/debugSplitMap';
 import { generateInitialGameState, useGameStore, type GameConfig, type GameRecord, type PlayerSlot } from '../store/gameStore';
 
 const MAP_SIZE_CONFIG = {
@@ -516,6 +518,7 @@ export default function HomeScreen() {
   const games = useGameStore((s) => s.games);
   const _hasHydrated = useGameStore((s) => s._hasHydrated);
   const startNewGame = useGameStore((s) => s.startNewGame);
+  const startDebugSplitMapGame = useGameStore((s) => s.startDebugSplitMapGame);
   const aiObserverMode = useGameStore((s) => s.aiObserverMode);
   const setAiObserverMode = useGameStore((s) => s.setAiObserverMode);
   const loadGame = useGameStore((s) => s.loadGame);
@@ -561,6 +564,7 @@ export default function HomeScreen() {
   const [visibility, setVisibility] = useState<VisibilityMode>('fog');
   const [planetMultipliers, setPlanetMultipliers] = useState<PlanetMultiplierMode>('on');
   const [flexibleMovement, setFlexibleMovement] = useState<FlexibleMovementMode>('on');
+  const [gameType, setGameType] = useState<GameType>('classic');
   const [settingHelp, setSettingHelp] = useState<'visibility' | 'multipliers' | 'movement' | null>(null);
   const [pendingRequestCount, setPendingRequestCount] = useState(0);
   const [openGameCount, setOpenGameCount] = useState(0);
@@ -1059,6 +1063,7 @@ export default function HomeScreen() {
     visibilityMode: VisibilityMode = 'fog',
     multiplierMode: PlanetMultiplierMode = 'on',
     movementMode: FlexibleMovementMode = 'on',
+    rulesMode: GameType = 'classic',
   ) => {
     const { width, height, planetCount } = computeMapDimensions(size, slots.length);
     const playerName = (slots[0]?.name ?? '').trim() || DEFAULT_PLAYER_NAME;
@@ -1067,9 +1072,10 @@ export default function HomeScreen() {
       mapWidth: width,
       mapHeight: height,
       planetCount,
-      visibility: visibilityMode,
+      visibility: isTotalAnnihilation(rulesMode) ? 'fog' : visibilityMode,
       planetMultipliers: multiplierMode,
-      flexibleMovement: movementMode,
+      flexibleMovement: isTotalAnnihilation(rulesMode) ? 'on' : movementMode,
+      gameType: rulesMode,
       ...(galaxyShape != null ? { galaxyShape } : {}),
     };
 
@@ -1191,6 +1197,7 @@ export default function HomeScreen() {
       visibility,
       planetMultipliers,
       flexibleMovement,
+      gameType,
     );
   };
 
@@ -1212,7 +1219,7 @@ export default function HomeScreen() {
     setCardMenu(null);
     showConfirm(
       'Play again?',
-      'Start a new game with the same players, map size, name, type, visibility, multipliers, and movement. The map will be randomized.',
+      'Start a new game with the same players, map size, name, map type, game type, visibility, multipliers, and movement. The map will be randomized.',
       () => {
         const size = record.config.mapSize;
         const slots = record.config.playerSlots;
@@ -1232,8 +1239,10 @@ export default function HomeScreen() {
           planetMultipliers: resolvePlanetMultipliers(
             record.config.planetMultipliers ?? record.state.planetMultipliers,
           ),
+          gameType: resolveGameType(record.config.gameType ?? record.state.gameType),
           flexibleMovement: resolveFlexibleMovement(
             record.config.flexibleMovement ?? record.state.flexibleMovement,
+            record.config.gameType ?? record.state.gameType,
           ),
           playMode: record.config.playMode,
         });
@@ -1250,7 +1259,7 @@ export default function HomeScreen() {
     }
     showConfirm(
       'Play again?',
-      'Start a new game with the same players, map size, name, type, visibility, multipliers, and movement. The map will be randomized.',
+      'Start a new game with the same players, map size, name, map type, game type, visibility, multipliers, and movement. The map will be randomized.',
       () => {
         const built = buildPlayAgainSlots(game, currentUser);
         if ('error' in built) {
@@ -1261,7 +1270,11 @@ export default function HomeScreen() {
         const galaxyShape = resolveGalaxyShape(game.mapConfig?.galaxyShape);
         const visibilityMode = resolveVisibility(game.mapConfig?.visibility);
         const multiplierMode = resolvePlanetMultipliers(game.mapConfig?.planetMultipliers);
-        const movementMode = resolveFlexibleMovement(game.mapConfig?.flexibleMovement);
+        const rulesMode = resolveGameType(game.mapConfig?.gameType);
+        const movementMode = resolveFlexibleMovement(
+          game.mapConfig?.flexibleMovement,
+          rulesMode,
+        );
         launchCampaign(
           game.name,
           built.slots,
@@ -1272,6 +1285,7 @@ export default function HomeScreen() {
           visibilityMode,
           multiplierMode,
           movementMode,
+          rulesMode,
         );
       },
     );
@@ -1538,6 +1552,69 @@ export default function HomeScreen() {
             <Text style={styles.eyebrow}>CREATE GAME</Text>
             <Text style={styles.title}>Create{'\n'}Game</Text>
             <View style={styles.titleRule} />
+          </View>
+
+          <View style={styles.section}>
+            <Text style={styles.label}>Game type</Text>
+            <View style={styles.gameTypeRow}>
+              {([
+                { id: 'classic' as const, title: 'Classic' },
+                {
+                  id: 'totalAnnihilation' as const,
+                  title: 'Total Annihilation',
+                  badge: 'In Development',
+                },
+              ]).map((option) => {
+                const selected = gameType === option.id;
+                const accessibilityLabel =
+                  'badge' in option && option.badge !== undefined
+                    ? `${option.title}, ${option.badge}`
+                    : option.title;
+                return (
+                  <Pressable
+                    key={option.id}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={accessibilityLabel}
+                    style={({ pressed }) => [
+                      styles.gameTypeTab,
+                      selected && styles.gameTypeTabSelected,
+                      pressed && !selected && styles.gameTypeTabPressed,
+                    ]}
+                    onPress={() => {
+                      setGameType(option.id);
+                      if (isTotalAnnihilation(option.id)) {
+                        setFlexibleMovement('on');
+                        setSettingHelp((current) =>
+                          current === 'visibility' || current === 'movement'
+                            ? null
+                            : current,
+                        );
+                      }
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.gameTypeTabTitle,
+                        selected && styles.gameTypeTabTitleSelected,
+                      ]}
+                    >
+                      {option.title}
+                    </Text>
+                    {'badge' in option && option.badge !== undefined && (
+                      <Text
+                        style={[
+                          styles.gameTypeTabBadge,
+                          selected && styles.gameTypeTabBadgeSelected,
+                        ]}
+                      >
+                        {option.badge}
+                      </Text>
+                    )}
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
 
           <View style={styles.section}>
@@ -1850,6 +1927,7 @@ export default function HomeScreen() {
             )}
           </View>
 
+          {gameType === 'classic' && (
           <View style={styles.section}>
             <View style={styles.settingLabelRow}>
               <Text style={styles.settingLabel}>Visibility</Text>
@@ -1913,6 +1991,7 @@ export default function HomeScreen() {
               })}
             </View>
           </View>
+          )}
 
           <View style={styles.section}>
             <View style={styles.settingLabelRow}>
@@ -1978,6 +2057,7 @@ export default function HomeScreen() {
             </View>
           </View>
 
+          {gameType === 'classic' && (
           <View style={styles.section}>
             <View style={styles.settingLabelRow}>
               <Text style={styles.settingLabel}>Flexible Movement</Text>
@@ -1987,7 +2067,7 @@ export default function HomeScreen() {
                 }
                 hitSlop={8}
                 accessibilityRole="button"
-                accessibilityLabel="Explain movement"
+                accessibilityLabel="Explain flexible movement"
                 style={[
                   styles.settingHelpButton,
                   settingHelp === 'movement' && styles.settingHelpButtonOpen,
@@ -2041,6 +2121,7 @@ export default function HomeScreen() {
               })}
             </View>
           </View>
+          )}
 
           {playerSlots.some((slot) => slot.type === 'ai') && (
             <View style={styles.section}>
@@ -2058,6 +2139,36 @@ export default function HomeScreen() {
                   thumbColor={aiObserverMode ? COLORS.accent : COLORS.panel}
                 />
               </View>
+            </View>
+          )}
+
+          {isLocalDevEnvironment() && (
+            <View style={styles.section}>
+              <Text style={styles.settingLabel}>Local sandbox</Text>
+              <Text style={styles.observerToggleSubtitle}>
+                Total Annihilation pass-and-play with two humans. Each owns half the map.
+                Every planet is class A–E, filled with factories set to full gold, 5
+                fighters each, and both players start with 10,000 gold. Fog and flexible
+                movement are on. Only available when running locally.
+              </Text>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.launchButton,
+                  styles.debugSplitMapButton,
+                  pressed && styles.launchButtonPressed,
+                ]}
+                onPress={() => {
+                  const p1 =
+                    (playerSlots[0]?.name ?? '').trim() ||
+                    currentUser?.username ||
+                    DEFAULT_PLAYER_NAME;
+                  const p2 = (playerSlots[1]?.name ?? '').trim() || 'Player 2';
+                  startDebugSplitMapGame(p1, p2);
+                  navigation.navigate('Game');
+                }}
+              >
+                <Text style={styles.launchButtonText}>Launch Split Map Sandbox</Text>
+              </Pressable>
             </View>
           )}
 
@@ -3187,6 +3298,49 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     letterSpacing: 0.5,
   },
+  gameTypeRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  gameTypeTab: {
+    flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    backgroundColor: COLORS.panel,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gameTypeTabSelected: {
+    backgroundColor: COLORS.accentDim,
+    borderColor: COLORS.accent,
+  },
+  gameTypeTabPressed: {
+    borderColor: COLORS.textMuted,
+  },
+  gameTypeTabTitle: {
+    color: COLORS.text,
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'center',
+    letterSpacing: 0.3,
+  },
+  gameTypeTabTitleSelected: {
+    color: COLORS.accent,
+  },
+  gameTypeTabBadge: {
+    marginTop: 2,
+    color: COLORS.textMuted,
+    fontSize: 11,
+    fontWeight: '600',
+    textAlign: 'center',
+    letterSpacing: 0.2,
+  },
+  gameTypeTabBadgeSelected: {
+    color: COLORS.accent,
+  },
   playModeRow: {
     flexDirection: 'row',
     gap: 10,
@@ -3393,6 +3547,10 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     paddingVertical: 16,
     alignItems: 'center',
+  },
+  debugSplitMapButton: {
+    marginTop: 12,
+    backgroundColor: '#4a6a8a',
   },
   launchButtonPressed: {
     opacity: 0.85,

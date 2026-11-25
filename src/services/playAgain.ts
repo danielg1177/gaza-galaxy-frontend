@@ -1,6 +1,6 @@
 import { DEFAULT_PLAYER_NAME } from '../constants/app';
 import { normalizePlanetMultipliers } from '../game/planetMultipliers';
-import { isGalaxyShape, type FlexibleMovementMode, type GalaxyShape, type MapSize, type PlanetMultiplierMode, type VisibilityMode } from '../game/types';
+import { isGalaxyShape, normalizeGameType, type FlexibleMovementMode, type GalaxyShape, type GameType, type MapSize, type PlanetMultiplierMode, type VisibilityMode } from '../game/types';
 import { normalizeVisibility } from '../game/visibility';
 import type { PlayerSlot } from '../store/gameStore';
 import type { ApiGame, ApiGamePlayer } from './gamesService';
@@ -27,8 +27,19 @@ export function resolvePlanetMultipliers(value: string | undefined): PlanetMulti
   return normalizePlanetMultipliers(value);
 }
 
-/** Create Game movement. Missing values keep straight planet-to-planet flights. */
-export function resolveFlexibleMovement(value: string | undefined): FlexibleMovementMode {
+/** Create Game rule set. Missing values stay on the classic rules. */
+export function resolveGameType(value: string | undefined): GameType {
+  return normalizeGameType(value);
+}
+
+/** Create Game movement. Total Annihilation always uses flexible paths. */
+export function resolveFlexibleMovement(
+  value: string | undefined,
+  gameType?: string,
+): FlexibleMovementMode {
+  if (resolveGameType(gameType) === 'totalAnnihilation') {
+    return 'on';
+  }
   return value === 'on' ? 'on' : 'off';
 }
 

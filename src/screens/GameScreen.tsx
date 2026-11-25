@@ -17,8 +17,10 @@ import {
   View,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { BuilderIcon, BuilderShipGlyph } from '../components/BuilderIcon';
 import { PlatformSlider } from '../components/PlatformSlider';
 import { ShipIcon, SPACE_SHIP_IMAGE } from '../components/ShipIcon';
+import { TurretIcon } from '../components/TurretIcon';
 import Svg, {
   Circle,
   Defs,
@@ -38,6 +40,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { RootStackParamList } from '../../App';
+import { BuildOrderPanel } from '../components/BuildOrderPanel';
 import { ConversationModal } from '../components/ConversationModal';
 import StrategicMapModal from '../components/StrategicMapModal';
 import {
@@ -45,6 +48,16 @@ import {
   formatResearchAmount,
   planetOutputMultiplier,
 } from '../game/planetMultipliers';
+import {
+  isFleetParkedOnStructure,
+  spaceStructureGoldCost,
+  spaceStructureLabel,
+  spaceStructureTurnsRemaining,
+  turretKillCapacity,
+  turretRangeClicks,
+  TURRET_BUILDER_TURNS,
+  TURRET_GOLD_COST,
+} from '../game/spaceStructureEngine';
 import {
   computeFactoryOutputs,
   MAX_TECH_LEVEL,
@@ -67,12 +80,25 @@ import {
 } from '../game/movementEngine';
 import { scheduledMovementId, resolveScheduledShipCount } from '../game/turnEngine';
 import { mulberry32 } from '../game/mapGenerator';
-import type { BuildingType, Fleet, OwnerId, Planet, Player, Position, RouteVertex, ScheduledMovement, TurnEvent } from '../game/types';
-import { flexibleMovementEnabled } from '../game/types';
+import type {
+  BuildingType,
+  Fleet,
+  OwnerId,
+  Planet,
+  Player,
+  Position,
+  RouteVertex,
+  ScheduledMovement,
+  SpaceStructure,
+  StructureBattleRemnant,
+  TurnEvent,
+} from '../game/types';
+import { flexibleMovementEnabled, isTotalAnnihilation } from '../game/types';
 import {
   applyVisibility,
   classifyPlanetSight,
   collectBattleLossRevealIds,
+  normalizeVisibility,
 } from '../game/visibility';
 import { needsForfeitPrompt, nextCommanderStatusNoticeFor } from '../game/playerControl';
 import { getFriendRequests } from '../services/friendsService';
@@ -121,6 +147,130 @@ function isLaunchOrder(order: PendingFleet): boolean {
   );
 }
 
+function cargoLabel(shipCount: number, builderCount?: number): string {
+  const builders = builderCount ?? 0;
+  if (builders <= 0) {
+    return String(shipCount);
+  }
+  if (shipCount <= 0) {
+    return String(builders);
+  }
+  return `${shipCount} · ${builders}`;
+}
+
+/** Icon centers for a fleet marker, fighter first then builder when both travel. */
+function fleetIconCenters(
+  cx: number,
+  cy: number,
+  towardX: number,
+  towardY: number,
+  size: number,
+  shipCount: number,
+  builderCount: number,
+): Array<{ x: number; y: number; count: number; kind: 'fighter' | 'builder' }> {
+  const builders = builderCount;
+  if (shipCount > 0 && builders > 0) {
+    const part = size * 0.82;
+    const dx = towardX - cx;
+    const dy = towardY - cy;
+    const length = Math.hypot(dx, dy);
+    const sideX = length > 0.001 ? -dy / length : 1;
+    const sideY = length > 0.001 ? dx / length : 0;
+    const spacing = part * 0.42;
+    return [
+      { x: cx - sideX * spacing, y: cy - sideY * spacing, count: shipCount, kind: 'fighter' },
+      { x: cx + sideX * spacing, y: cy + sideY * spacing, count: builders, kind: 'builder' },
+    ];
+  }
+  if (builders > 0) {
+    return [{ x: cx, y: cy, count: builders, kind: 'builder' }];
+  }
+  return [{ x: cx, y: cy, count: shipCount, kind: 'fighter' }];
+}
+
+function FleetCargoCounts({
+  cx,
+  cy,
+  towardX,
+  towardY,
+  size,
+  shipCount,
+  builderCount,
+  fill,
+  fontSize,
+}: {
+  cx: number;
+  cy: number;
+  towardX: number;
+  towardY: number;
+  size: number;
+  shipCount: number;
+  builderCount?: number;
+  fill: string;
+  fontSize: number;
+}) {
+  const builders = builderCount ?? 0;
+  const icons = fleetIconCenters(cx, cy, towardX, towardY, size, shipCount, builders);
+  const mixed = shipCount > 0 && builders > 0;
+  const spriteSize = mixed ? size * 0.82 : size;
+  // Keep digits clear of the ship art: outside the sprite, then the usual marker gap.
+  const countXPad = spriteSize / 2 + FLEET_MARKER_TEXT_OFFSET_X + 2;
+  const lineGap = fontSize + 2;
+
+  if (!mixed) {
+    const icon = icons[0];
+    return (
+      <SvgText
+        x={icon.x + countXPad}
+        y={icon.y - FLEET_MARKER_TEXT_OFFSET_Y}
+        fill={fill}
+        fontSize={fontSize}
+        fontWeight="700"
+      >
+        {icon.count}
+      </SvgText>
+    );
+  }
+
+  // Fighter then builder, stacked beside the formation and clear of both ships.
+  const rightEdge = Math.max(...icons.map((icon) => icon.x)) + spriteSize / 2;
+  const labelX = rightEdge + FLEET_MARKER_TEXT_OFFSET_X + 2;
+  const midY = (icons[0].y + icons[1].y) / 2;
+  return (
+    <G>
+      {icons.map((icon, index) => (
+        <SvgText
+          key={icon.kind}
+          x={labelX}
+          y={midY + (index - 0.5) * lineGap + fontSize * 0.35}
+          fill={fill}
+          fontSize={fontSize}
+          fontWeight="700"
+        >
+          {icon.count}
+        </SvgText>
+      ))}
+    </G>
+  );
+}
+
+function fleetTooltipLabel(
+  shipCount: number,
+  builderCount: number | undefined,
+  ownerPrefix: string,
+): string {
+  const builders = builderCount ?? 0;
+  const fighters =
+    shipCount === 1 ? '1 fighter' : `${shipCount} fighters`;
+  if (builders <= 0) {
+    const ships = shipCount === 1 ? '1 ship' : `${shipCount} ships`;
+    return ownerPrefix.length > 0 ? `${ownerPrefix} · ${ships}` : ships;
+  }
+  const builderText = builders === 1 ? '1 builder' : `${builders} builders`;
+  const body = shipCount > 0 ? `${fighters} · ${builderText}` : builderText;
+  return ownerPrefix.length > 0 ? `${ownerPrefix} · ${body}` : body;
+}
+
 /**
  * Queue a hold, redirect, or split for an in-flight fleet.
  * Splits peel ships off and can stack; hold/redirect apply only to the remainder
@@ -135,8 +285,10 @@ function queueFleetCourseChange(order: PendingFleet): void {
   const previous = useGameStore.getState().queuedOrders;
   let kept: PendingFleet[];
   if (order.splitFleetId !== undefined) {
+    // New peel stacks with existing peels; leave remainder hold/redirect alone.
     kept = previous;
   } else {
+    // Hold/redirect replace each other but keep peels for this fleet.
     kept = previous.filter(
       (existing) =>
         existing.redirectFleetId !== fleetId && existing.holdFleetId !== fleetId,
@@ -156,34 +308,52 @@ function queueFleetCourseChange(order: PendingFleet): void {
   useGameStore.setState({ queuedOrders: [...unrelated, ...peels, ...remainderOrders] });
 }
 
-function queuedSplitShips(fleetId: string, queuedOrders: PendingFleet[]): number {
-  return queuedOrders.reduce((sum, order) => {
-    if (order.splitFleetId !== fleetId) {
-      return sum;
-    }
-    return sum + order.shipCount;
-  }, 0);
+function queuedSplitTotals(
+  fleetId: string,
+  queuedOrders: PendingFleet[],
+): { ships: number; builders: number } {
+  return queuedOrders.reduce(
+    (sum, order) => {
+      if (order.splitFleetId !== fleetId) {
+        return sum;
+      }
+      return {
+        ships: sum.ships + order.shipCount,
+        builders: sum.builders + (order.builderCount ?? 0),
+      };
+    },
+    { ships: 0, builders: 0 },
+  );
 }
 
 /** Fleet as shown/acted on after queued peels: remaining cargo only. */
 function fleetRemainingAfterSplits(fleet: Fleet, queuedOrders: PendingFleet[]): Fleet {
-  return {
-    ...fleet,
-    shipCount: Math.max(0, fleet.shipCount - queuedSplitShips(fleet.id, queuedOrders)),
-  };
-}
-
-function fleetCargoTotal(fleet: Fleet): number {
-  return fleet.shipCount;
+  const peeled = queuedSplitTotals(fleet.id, queuedOrders);
+  const shipCount = Math.max(0, fleet.shipCount - peeled.ships);
+  const builderCount = Math.max(0, (fleet.builderCount ?? 0) - peeled.builders);
+  const next: Fleet = { ...fleet, shipCount };
+  if (builderCount > 0) {
+    next.builderCount = builderCount;
+  } else {
+    delete next.builderCount;
+  }
+  return next;
 }
 
 interface PathDraft {
-  source: { kind: 'planet'; planetId: string } | { kind: 'fleet'; fleetId: string };
+  source:
+    | { kind: 'planet'; planetId: string }
+    | { kind: 'structure'; structureId: string }
+    | { kind: 'fleet'; fleetId: string };
   committed: RouteVertex[];
   pending: RouteVertex | null;
   extending: boolean;
   /** Peel a subset onto this path; remainder keeps its current course or hold. */
   split?: boolean;
+}
+
+function fleetCargoTotal(fleet: Fleet): number {
+  return fleet.shipCount + (fleet.builderCount ?? 0);
 }
 
 function clampClickToMap(point: Position, width: number, height: number): Position {
@@ -199,12 +369,20 @@ function pathSourcePosition(
   source: PathDraft['source'],
   planets: Planet[],
   fleets: Fleet[],
+  structures: SpaceStructure[] = [],
 ): Position | null {
   if (source.kind === 'planet') {
     return planets.find((planet) => planet.id === source.planetId)?.position ?? null;
   }
+  if (source.kind === 'structure') {
+    return structures.find((site) => site.id === source.structureId)?.position ?? null;
+  }
   const fleet = fleets.find((candidate) => candidate.id === source.fleetId);
   return fleet === undefined ? null : fleetMapPosition(fleet, planets);
+}
+
+function pathDestinationId(vertex: RouteVertex): string {
+  return vertex.planetId ?? vertex.structureId ?? '';
 }
 
 function pathFuelBudget(
@@ -213,7 +391,7 @@ function pathFuelBudget(
   techLevel: number,
 ): number {
   const range = effectiveRange(techLevel);
-  if (source.kind === 'planet') {
+  if (source.kind === 'planet' || source.kind === 'structure') {
     return range;
   }
   const fleet = fleets.find((candidate) => candidate.id === source.fleetId);
@@ -236,8 +414,8 @@ function formatProductionAmount(value: number): string {
 }
 
 /** UI label for planet tier letter (stored uppercase A–P in game state). */
-function displayPlanetClass(planetClass: string): string {
-  return planetClass.toLowerCase();
+function displayPlanetClass(planetClass: string | undefined): string {
+  return (planetClass ?? '').toLowerCase();
 }
 
 /** Class letter for a fog-filtered planet. Hidden worlds show an unknown mark. */
@@ -318,7 +496,11 @@ function WrenchIcon({ color, size = 18 }: { color: string; size?: number }) {
 
 type CombatTurnEvent = Extract<TurnEvent, { kind: 'combat' }>;
 type MultiwayCombatTurnEvent = Extract<TurnEvent, { kind: 'multiway_combat' }>;
-type HumanCombatTurnEvent = CombatTurnEvent | MultiwayCombatTurnEvent;
+type TurretDefenseTurnEvent = Extract<TurnEvent, { kind: 'turret_defense' }>;
+type HumanCombatTurnEvent =
+  | CombatTurnEvent
+  | MultiwayCombatTurnEvent
+  | TurretDefenseTurnEvent;
 type FleetArrivedTurnEvent = Extract<TurnEvent, { kind: 'fleet_arrived' }>;
 type BuildCompleteTurnEvent = Extract<TurnEvent, { kind: 'build_complete' }>;
 
@@ -421,6 +603,28 @@ function formatTurnEvent(
         ? `You Won (${event.remainingShips} remaining)`
         : `${event.winnerName} Won (${event.remainingShips} remaining)`;
       return `${event.planetName}: Free-for-all — ${outcome}`;
+    }
+    case 'turret_defense': {
+      const loc = `${event.position.x.toFixed(1)}, ${event.position.y.toFixed(1)}`;
+      const humanPlayer =
+        localHumanPlayerId !== undefined
+          ? players?.find((p) => p.id === localHumanPlayerId)
+          : undefined;
+      const youOwn =
+        humanPlayer !== undefined && event.ownerName === humanPlayer.name;
+      const youHit =
+        humanPlayer !== undefined && event.victimName === humanPlayer.name;
+      if (youOwn) {
+        return `Your turret at (${loc}) destroyed ${event.shipsDestroyedByTurret} of ${event.victimName}'s fighters${
+          event.turretDestroyed ? ' — turret destroyed' : ''
+        }`;
+      }
+      if (youHit) {
+        return `Turret at (${loc}) destroyed ${event.shipsDestroyedByTurret} of your fighters${
+          event.turretDestroyed ? ' — you destroyed the turret' : ''
+        }`;
+      }
+      return `Turret at (${loc}): ${event.ownerName} vs ${event.victimName}`;
     }
   }
 }
@@ -590,6 +794,9 @@ function isHumanHomePlanetCapturedByEnemy(
   localHumanPlayerId: string | undefined,
   players: Player[],
 ): boolean {
+  if (event.kind === 'turret_defense') {
+    return false;
+  }
   const humanPlayer =
     localHumanPlayerId !== undefined
       ? players.find((player) => player.id === localHumanPlayerId)
@@ -611,6 +818,9 @@ function isHumanHomePlanetCapturedByEnemy(
 
 /** True when the battle outcome transferred planet ownership (attacker capture or multi-way winner). */
 function isPlanetCaptureEvent(event: HumanCombatTurnEvent): boolean {
+  if (event.kind === 'turret_defense') {
+    return event.turretDestroyed;
+  }
   if (event.kind === 'combat') {
     return event.attackerWon;
   }
@@ -651,6 +861,22 @@ function getHumanBattleOutcomeIsVictory(
 ): boolean | null {
   if (event.kind === 'combat') {
     return getBattleReportDetails(event, localHumanPlayerId, players).outcomeIsVictory;
+  }
+  if (event.kind === 'turret_defense') {
+    const humanPlayer = players.find((player) => player.id === localHumanPlayerId);
+    if (humanPlayer === undefined) {
+      return null;
+    }
+    if (event.ownerName === humanPlayer.name) {
+      return !event.turretDestroyed;
+    }
+    if (event.victimName === humanPlayer.name) {
+      if (event.overflowCombat) {
+        return event.attackerWonOverflow;
+      }
+      return false;
+    }
+    return null;
   }
   const humanPlayer = players.find((player) => player.id === localHumanPlayerId);
   const humanParticipant =
@@ -776,7 +1002,8 @@ function BattleReportCard({
   event: CombatTurnEvent;
   localHumanPlayerId: string | undefined;
   players: Player[];
-  planetClass: string;
+  /** Absent for structure fights (turret / space build). */
+  planetClass?: string;
   turnEvents: TurnEvent[];
   homePlanetConquestHighlight?: boolean;
   homePlanetCaptureDanger?: boolean;
@@ -787,6 +1014,7 @@ function BattleReportCard({
       : getBattleReportDetails(event, '', []);
   const sides = getBattleReportSides(event, localHumanPlayerId, players, turnEvents);
   const remainingToShow = getVictorRemainingShips(event);
+  const classLabel = (planetClass ?? '').trim();
 
   return (
     <View
@@ -823,16 +1051,20 @@ function BattleReportCard({
       <BattleReportRoundLabel roundNumber={event.roundNumber} />
       <View style={styles.battleReportHeader}>
         <View style={styles.battleReportPlanetCircle}>
-          <Text
-            style={[
-              styles.battleReportPlanetCircleText,
-              {
-                transform: [{ translateY: planetClassOpticalOffsetY(planetClass, 16) }],
-              },
-            ]}
-          >
-            {displayPlanetClass(planetClass)}
-          </Text>
+          {classLabel.length > 0 ? (
+            <Text
+              style={[
+                styles.battleReportPlanetCircleText,
+                {
+                  transform: [{ translateY: planetClassOpticalOffsetY(classLabel, 16) }],
+                },
+              ]}
+            >
+              {displayPlanetClass(classLabel)}
+            </Text>
+          ) : (
+            <TurretIcon size={22} />
+          )}
         </View>
         <View style={styles.battleReportHeaderCenter}>
           <Text
@@ -1061,6 +1293,125 @@ function MultiwayBattleReportCard({
   );
 }
 
+function TurretDefenseReportCard({
+  event,
+  localHumanPlayerId,
+  players,
+}: {
+  event: TurretDefenseTurnEvent;
+  localHumanPlayerId: string | undefined;
+  players: Player[];
+}) {
+  const humanPlayer =
+    localHumanPlayerId !== undefined
+      ? players.find((player) => player.id === localHumanPlayerId)
+      : undefined;
+  const outcome =
+    localHumanPlayerId !== undefined
+      ? getHumanBattleOutcomeIsVictory(event, localHumanPlayerId, players)
+      : null;
+  const youOwn = humanPlayer !== undefined && event.ownerName === humanPlayer.name;
+  const youHit = humanPlayer !== undefined && event.victimName === humanPlayer.name;
+  const ownerLabel = youOwn ? 'You' : event.ownerName;
+  const victimLabel = youHit ? 'You' : event.victimName;
+
+  return (
+    <View
+      style={[
+        styles.battleReportCard,
+        outcome === true
+          ? styles.battleReportCardVictory
+          : outcome === false
+            ? styles.battleReportCardDefeat
+            : undefined,
+      ]}
+    >
+      <BattleReportRoundLabel roundNumber={event.roundNumber} />
+      <View style={styles.battleReportHeader}>
+        <View style={styles.battleReportPlanetCircle}>
+          <TurretIcon size={22} />
+        </View>
+        <View style={styles.battleReportHeaderCenter}>
+          <Text style={styles.battleReportPlanetName}>{event.planetName}</Text>
+        </View>
+        <View style={styles.battleReportHeaderEnd}>
+          {outcome !== null && (
+            <Text
+              style={[
+                styles.battleReportOutcomeBadge,
+                outcome
+                  ? styles.battleReportOutcomeWin
+                  : styles.battleReportOutcomeLoss,
+              ]}
+            >
+              {outcome ? 'W' : 'L'}
+            </Text>
+          )}
+        </View>
+      </View>
+      <View style={styles.battleReportTroopsRow}>
+        <View style={styles.battleReportTroopColumn}>
+          <View style={styles.battleReportTroopCountRow}>
+            <TurretIcon size={28} />
+            {event.overflowCombat && event.garrisonShipsBefore > 0 && (
+              <>
+                <Text style={styles.battleReportTurretPlus}>+</Text>
+                <Text style={styles.battleReportTroopCount}>
+                  {event.garrisonShipsBefore}
+                </Text>
+                <ShipIcon />
+              </>
+            )}
+          </View>
+          <Text
+            style={
+              ownerLabel === 'You'
+                ? styles.battleReportTroopLabelYou
+                : styles.battleReportTroopLabelOpponent
+            }
+          >
+            {ownerLabel}
+          </Text>
+        </View>
+        <View style={styles.battleReportVsColumn}>
+          <Text style={styles.battleReportVsText}>attacked</Text>
+        </View>
+        <View style={styles.battleReportTroopColumn}>
+          <View style={styles.battleReportTroopCountRow}>
+            <Text style={styles.battleReportTroopCount}>{event.shipsHit}</Text>
+            <ShipIcon />
+          </View>
+          <Text
+            style={
+              victimLabel === 'You'
+                ? styles.battleReportTroopLabelYou
+                : styles.battleReportTroopLabelOpponent
+            }
+          >
+            {victimLabel}
+          </Text>
+        </View>
+      </View>
+      {event.overflowCombat && (
+        <View style={styles.battleReportRemainingRow}>
+          <Text
+            style={[
+              styles.battleReportRemainingText,
+              outcome === true
+                ? styles.battleReportRemainingVictory
+                : outcome === false
+                  ? styles.battleReportRemainingDefeat
+                  : styles.battleReportRemainingNeutral,
+            ]}
+          >
+            {event.remainingShips} remaining
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+}
+
 const CELL_SIZE = 18;
 const PLANET_VISUAL_SCALE = 1.5;
 const PLANET_HIT_RADIUS = CELL_SIZE * 1.45 * PLANET_VISUAL_SCALE;
@@ -1075,6 +1426,7 @@ const PLANET_BATTLE_ICON_MARGIN = Math.max(1, Math.round((1 / 18) * CELL_SIZE * 
 const SHIP_COUNT_FONT_SIZE = Math.max(2, Math.round((7 / 18) * CELL_SIZE * PLANET_VISUAL_SCALE));
 const SHIP_COUNT_ABOVE_GAP = 0;
 const SHIP_COUNT_RIGHT_INSET = Math.max(1, Math.round((3 / 18) * CELL_SIZE * PLANET_VISUAL_SCALE));
+const GARRISON_ICON_SIZE = SHIP_COUNT_FONT_SIZE;
 const PLANET_BATTLE_ICON_FONT_SIZE = Math.max(2, Math.round((7 / 18) * CELL_SIZE * PLANET_VISUAL_SCALE));
 const BUILD_BADGE_SIZE = Math.max(
   6,
@@ -1093,7 +1445,8 @@ const PLANET_SELECTION_ACCENT = '#4060c8';
 const FLEET_SHIP_SIZE = Math.max(16, Math.round((20 / 18) * CELL_SIZE));
 /**
  * Fleet tap/drag hit radius in map pixels. Kept to the ship icon so a fleet
- * stacked on a planet still leaves the rest of the planet tappable.
+ * stacked on a planet (e.g. home) still leaves the rest of the planet tappable;
+ * fleet checks stay above planet checks when the pointer is on the icon itself.
  */
 const FLEET_HIT_RADIUS = FLEET_SHIP_SIZE * 0.5;
 /** Soft halo behind a ship that is holding in space. */
@@ -1282,6 +1635,7 @@ function FleetTooltipOverlay({
   onLeave,
   onSplit,
   onCancelSplit,
+  onBuild,
 }: {
   tooltip: FleetTooltipData;
   players: Player[];
@@ -1290,6 +1644,7 @@ function FleetTooltipOverlay({
   onLeave?: () => void;
   onSplit?: () => void;
   onCancelSplit?: () => void;
+  onBuild?: () => void;
 }) {
   const { width: windowWidth } = useWindowDimensions();
   const opacity = useRef(new RNAnimated.Value(1)).current;
@@ -1316,10 +1671,15 @@ function FleetTooltipOverlay({
     });
   }, [clearAutoDismissTimer, onDismiss, opacity]);
 
-  const showOrders = onLeave !== undefined || onSplit !== undefined;
+  const showOrders =
+    onLeave !== undefined || onSplit !== undefined || onBuild !== undefined;
   const keepTooltipOpen = showOrders || onCancelSplit !== undefined;
   const fuel = fleetFuelReadout(tooltip.fleet, players);
   const cardWidth = 300;
+  const orderRows =
+    (onBuild !== undefined ? 1 : 0) +
+    (onLeave !== undefined ? 1 : 0) +
+    (onSplit !== undefined ? 1 : 0);
   useEffect(() => {
     opacity.setValue(1);
     clearAutoDismissTimer();
@@ -1330,15 +1690,7 @@ function FleetTooltipOverlay({
       fadeOutAndDismiss();
     }, FLEET_TOOLTIP_VISIBLE_MS);
     return clearAutoDismissTimer;
-  }, [
-    tooltip.fleet.id,
-    tooltip.absX,
-    tooltip.absY,
-    clearAutoDismissTimer,
-    fadeOutAndDismiss,
-    opacity,
-    keepTooltipOpen,
-  ]);
+  }, [tooltip.fleet.id, tooltip.absX, tooltip.absY, clearAutoDismissTimer, fadeOutAndDismiss, opacity, keepTooltipOpen]);
 
   return (
     <RNAnimated.View
@@ -1347,7 +1699,10 @@ function FleetTooltipOverlay({
         {
           opacity,
           width: cardWidth,
-          top: Math.max(8, tooltip.absY - (fuel !== null ? 196 : 150)),
+          top: Math.max(
+            8,
+            tooltip.absY - (fuel !== null ? 196 : 150) - Math.max(0, orderRows - 2) * 36,
+          ),
           left: Math.max(8, Math.min(tooltip.absX - cardWidth / 2, windowWidth - cardWidth - 8)),
         },
       ]}
@@ -1369,8 +1724,12 @@ function FleetTooltipOverlay({
         <View style={styles.fleetTooltipHeader}>
           <Text style={styles.fleetTooltipShips} numberOfLines={1}>
             {tooltip.fleet.ownerId !== localHumanPlayerId
-              ? `${getOwnerName(tooltip.fleet.ownerId, players)} · ${tooltip.fleet.shipCount} ships`
-              : `${tooltip.fleet.shipCount} ships`}
+              ? fleetTooltipLabel(
+                  tooltip.fleet.shipCount,
+                  tooltip.fleet.builderCount,
+                  getOwnerName(tooltip.fleet.ownerId, players),
+                )
+              : fleetTooltipLabel(tooltip.fleet.shipCount, tooltip.fleet.builderCount, '')}
           </Text>
           <Pressable
             style={styles.fleetTooltipClose}
@@ -1412,6 +1771,14 @@ function FleetTooltipOverlay({
         </View>
         {showOrders && (
           <View style={styles.fleetTooltipActions}>
+            {onBuild !== undefined && (
+              <Pressable
+                style={[styles.fleetTooltipAction, styles.fleetTooltipActionPrimary]}
+                onPress={onBuild}
+              >
+                <Text style={styles.fleetTooltipActionPrimaryText}>Build</Text>
+              </Pressable>
+            )}
             {onLeave !== undefined && (
               <Pressable style={styles.fleetTooltipAction} onPress={onLeave}>
                 <Text style={styles.fleetTooltipActionText}>Leave here</Text>
@@ -1426,6 +1793,521 @@ function FleetTooltipOverlay({
               </Pressable>
             )}
           </View>
+        )}
+      </View>
+    </RNAnimated.View>
+  );
+}
+
+/** Incomplete build sites pulse gray; finished sites use the normal icon. */
+function SpaceStructureMarker({
+  site,
+  color,
+  highlighted,
+  fighterCount,
+  builderCount,
+  hadBattleThisTurn = false,
+  showCaptureChoiceCue = false,
+}: {
+  site: SpaceStructure;
+  color: string;
+  highlighted: boolean;
+  fighterCount: number;
+  builderCount: number;
+  hadBattleThisTurn?: boolean;
+  /** True only for the capturer who still owes Keep/Scrap — not the loser. */
+  showCaptureChoiceCue?: boolean;
+}) {
+  const pulse = useRef(new RNAnimated.Value(0.55)).current;
+  const center = clickToPixel(site.position);
+  const size = PLANET_SIZE * (highlighted ? 1.05 : 0.9);
+  const underConstruction = !site.complete;
+  const needsCaptureChoice =
+    showCaptureChoiceCue && site.awaitingCaptureChoice === true;
+
+  useEffect(() => {
+    if (!underConstruction) {
+      pulse.setValue(1);
+      return;
+    }
+    const animation = RNAnimated.loop(
+      RNAnimated.sequence([
+        RNAnimated.timing(pulse, {
+          toValue: 1,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+        RNAnimated.timing(pulse, {
+          toValue: 0.4,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    animation.start();
+    return () => animation.stop();
+  }, [underConstruction, pulse]);
+
+  const showGarrison = fighterCount > 0 || builderCount > 0;
+
+  return (
+    <View
+      pointerEvents="none"
+      style={[
+        styles.spaceStructureMarkerWrap,
+        {
+          left: center.x - size / 2,
+          top: center.y - size / 2,
+          width: size,
+          height: size,
+        },
+      ]}
+    >
+      {needsCaptureChoice && (
+        <Text
+          style={[
+            styles.structureCaptureBang,
+            {
+              left: size / 2 - 6,
+              top: -PLANET_BATTLE_ICON_FONT_SIZE - 2,
+              fontSize: PLANET_BATTLE_ICON_FONT_SIZE + 4,
+              lineHeight: PLANET_BATTLE_ICON_FONT_SIZE + 6,
+            },
+          ]}
+        >
+          !
+        </Text>
+      )}
+      <View
+        style={[
+          styles.spaceStructureMarker,
+          {
+            width: size,
+            height: size,
+            // Own mid-builds stay gray; enemy mid-builds use a red ring.
+            borderColor: underConstruction
+              ? needsCaptureChoice
+                ? '#e6b422'
+                : color === ENEMY_PLANET_COLOR
+                  ? ENEMY_PLANET_COLOR
+                  : '#8a8a8a'
+              : color,
+            borderWidth: highlighted || needsCaptureChoice ? 3 : 2,
+            backgroundColor: underConstruction ? '#2a2a2a' : '#1a2438',
+          },
+        ]}
+      >
+        <RNAnimated.View style={{ opacity: underConstruction ? pulse : 1 }}>
+          <TurretIcon size={size * 0.72} muted={underConstruction} />
+        </RNAnimated.View>
+      </View>
+      {hadBattleThisTurn && (
+        <Text
+          style={[
+            styles.planetBattleIcon,
+            {
+              left: size + PLANET_BATTLE_ICON_MARGIN,
+              top: size / 2 - PLANET_BATTLE_ICON_FONT_SIZE / 2,
+            },
+          ]}
+        >
+          🔥
+        </Text>
+      )}
+      {showGarrison && (
+        <View
+          style={[
+            styles.garrisonStack,
+            {
+              left: size - SHIP_COUNT_RIGHT_INSET,
+              top: -SHIP_COUNT_ABOVE_GAP - SHIP_COUNT_FONT_SIZE,
+            },
+          ]}
+        >
+          {fighterCount > 0 && (
+            <View style={styles.garrisonRow}>
+              <Text style={styles.garrisonCount}>{fighterCount}</Text>
+              <ShipIcon size={GARRISON_ICON_SIZE} />
+            </View>
+          )}
+          {builderCount > 0 && (
+            <View style={[styles.garrisonRow, fighterCount > 0 && styles.garrisonRowBelow]}>
+              <Text style={styles.garrisonCount}>{builderCount}</Text>
+              <BuilderIcon size={GARRISON_ICON_SIZE} />
+            </View>
+          )}
+        </View>
+      )}
+    </View>
+  );
+}
+
+/** One-turn ghost for a lost or destroyed open-space build. */
+function SpaceStructureRemnantMarker({
+  remnant,
+  variant,
+  highlighted,
+}: {
+  remnant: StructureBattleRemnant;
+  variant: 'lost' | 'destroyed';
+  highlighted: boolean;
+}) {
+  const center = clickToPixel(remnant.position);
+  const size = PLANET_SIZE * (highlighted ? 1.05 : 0.9);
+  const color = variant === 'lost' ? ENEMY_PLANET_COLOR : '#8a8a8a';
+  return (
+    <View
+      pointerEvents="none"
+      style={[
+        styles.spaceStructureMarkerWrap,
+        {
+          left: center.x - size / 2,
+          top: center.y - size / 2,
+          width: size,
+          height: size,
+          opacity: variant === 'lost' ? 0.9 : 0.85,
+        },
+      ]}
+    >
+      <View
+        style={[
+          styles.spaceStructureMarker,
+          {
+            width: size,
+            height: size,
+            borderColor: highlighted ? color : variant === 'destroyed' ? '#c0392b' : color,
+            borderWidth: highlighted || variant === 'destroyed' ? 3 : 2,
+            backgroundColor: '#1a1a1a',
+          },
+        ]}
+      >
+        <TurretIcon size={size * 0.72} muted />
+        {variant === 'destroyed' && (
+          <View style={styles.structureRemnantXOverlay} pointerEvents="none">
+            <Text style={styles.structureRemnantX}>✕</Text>
+          </View>
+        )}
+      </View>
+      <Text
+        style={[
+          styles.planetBattleIcon,
+          {
+            left: size + PLANET_BATTLE_ICON_MARGIN,
+            top: size / 2 - PLANET_BATTLE_ICON_FONT_SIZE / 2,
+          },
+        ]}
+      >
+        🔥
+      </Text>
+    </View>
+  );
+}
+
+function StructureCaptureChoiceActions({
+  site,
+  onKeep,
+  onScrap,
+  compact = false,
+}: {
+  site: SpaceStructure;
+  onKeep: () => void;
+  onScrap: () => void;
+  compact?: boolean;
+}) {
+  const label = spaceStructureLabel(site.kind);
+  return (
+    <View style={compact ? styles.structureCaptureChoiceCompact : styles.structureCaptureChoice}>
+      <Text style={styles.structureCaptureChoiceTitle}>
+        Captured {label} — keep or scrap?
+      </Text>
+      <Text style={styles.structureCaptureChoiceBody}>
+        Progress {site.workDone}/{site.workRequired}
+        {site.shipCount > 0
+          ? ` · ${site.shipCount} fighter${site.shipCount === 1 ? '' : 's'}`
+          : ''}
+        {site.builderCount > 0
+          ? ` · ${site.builderCount} builder${site.builderCount === 1 ? '' : 's'}`
+          : ''}
+      </Text>
+      <Text style={styles.structureCaptureChoiceHint}>
+        Keep continues the project. Scrap leaves your troops holding here.
+      </Text>
+      <View style={styles.structureCaptureChoiceActions}>
+        <Pressable
+          style={[styles.modalBtn, styles.modalBtnSecondary, styles.structureCaptureChoiceBtn]}
+          onPress={onScrap}
+        >
+          <Text style={styles.modalBtnSecondaryText}>Scrap</Text>
+        </Pressable>
+        <Pressable
+          style={[styles.modalBtn, styles.modalBtnPrimary, styles.structureCaptureChoiceBtn]}
+          onPress={onKeep}
+        >
+          <Text style={styles.primaryButtonText}>Keep</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+function StructureBuildTooltipOverlay({
+  tooltip,
+  onDismiss,
+  techLevel = 0,
+  fighterCount,
+  builderCount,
+  isOwned,
+  battleEvent,
+  localHumanPlayerId,
+  players,
+  turnEvents,
+  onKeepCapture,
+  onScrapCapture,
+  onShowRange,
+  actionsArmed = true,
+}: {
+  tooltip: {
+    site: SpaceStructure;
+    remnant?: StructureBattleRemnant;
+    absX: number;
+    absY: number;
+  };
+  onDismiss: () => void;
+  techLevel?: number;
+  fighterCount?: number;
+  builderCount?: number;
+  /** Current viewer holds this site (or held it, for a lost remnant). */
+  isOwned: boolean;
+  battleEvent?: HumanCombatTurnEvent;
+  localHumanPlayerId?: string;
+  players?: Player[];
+  turnEvents?: TurnEvent[];
+  onKeepCapture?: () => void;
+  onScrapCapture?: () => void;
+  /** Owned complete turret: dismiss popup but keep the range circle pinned. */
+  onShowRange?: () => void;
+  /** False until the opening map-tap's click has been swallowed. */
+  actionsArmed?: boolean;
+}) {
+  const { width: windowWidth } = useWindowDimensions();
+  const opacity = useRef(new RNAnimated.Value(1)).current;
+  const turns = spaceStructureTurnsRemaining(tooltip.site);
+  const label = spaceStructureLabel(tooltip.site.kind);
+  const fighters = fighterCount ?? tooltip.site.shipCount;
+  const builders = builderCount ?? tooltip.site.builderCount;
+  const killCap = turretKillCapacity(techLevel);
+  const isDestroyedRemnant = tooltip.remnant?.outcome === 'destroyed';
+  const isLostRemnant =
+    tooltip.remnant !== undefined && tooltip.remnant.outcome !== 'destroyed';
+  const underConstruction = !tooltip.site.complete;
+  const needsCaptureChoice =
+    !isDestroyedRemnant &&
+    !isLostRemnant &&
+    tooltip.site.awaitingCaptureChoice === true &&
+    onKeepCapture !== undefined &&
+    onScrapCapture !== undefined;
+  const showBattleAbove = battleEvent !== undefined;
+  const showRangeAction =
+    isOwned &&
+    tooltip.site.complete &&
+    tooltip.site.kind === 'turret' &&
+    onShowRange !== undefined;
+  const holdOpen =
+    needsCaptureChoice ||
+    isDestroyedRemnant ||
+    isLostRemnant ||
+    showBattleAbove ||
+    showRangeAction;
+  const cardWidth = showBattleAbove || needsCaptureChoice || isDestroyedRemnant ? 320 : 260;
+  const left = Math.max(8, Math.min(tooltip.absX - cardWidth / 2, windowWidth - cardWidth - 8));
+  const top = Math.max(8, tooltip.absY - (holdOpen ? (showBattleAbove ? 320 : 200) : 120));
+  const accentColor = isDestroyedRemnant
+    ? COLORS.defeat
+    : isOwned
+      ? '#2e8a50'
+      : ENEMY_PLANET_COLOR;
+
+  useEffect(() => {
+    opacity.setValue(1);
+    if (holdOpen) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      RNAnimated.timing(opacity, {
+        toValue: 0,
+        duration: FLEET_TOOLTIP_FADE_MS,
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) {
+          onDismiss();
+        }
+      });
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [tooltip.site.id, onDismiss, opacity, holdOpen]);
+
+  const progressLine = underConstruction
+    ? isDestroyedRemnant || isLostRemnant
+      ? `Progress was ${tooltip.site.workDone}/${tooltip.site.workRequired}`
+      : turns === 0
+        ? `Finishing this round · ${tooltip.site.workDone}/${tooltip.site.workRequired}`
+        : turns === 1
+          ? `1 round remaining · ${tooltip.site.workDone}/${tooltip.site.workRequired}`
+          : `${turns} rounds remaining · ${tooltip.site.workDone}/${tooltip.site.workRequired}`
+    : null;
+
+  return (
+    <RNAnimated.View
+      style={[styles.structureTooltipStack, { left, top, width: cardWidth, opacity }]}
+      pointerEvents={holdOpen ? 'auto' : 'box-none'}
+    >
+      {showBattleAbove &&
+        battleEvent !== undefined &&
+        localHumanPlayerId !== undefined &&
+        players !== undefined && (
+          <View style={styles.structureBattleReportAbove}>
+            {battleEvent.kind === 'combat' ? (
+              <BattleReportCard
+                event={battleEvent}
+                localHumanPlayerId={localHumanPlayerId}
+                players={players}
+                turnEvents={turnEvents ?? []}
+              />
+            ) : battleEvent.kind === 'turret_defense' ? (
+              <TurretDefenseReportCard
+                event={battleEvent}
+                localHumanPlayerId={localHumanPlayerId}
+                players={players}
+              />
+            ) : (
+              <MultiwayBattleReportCard
+                event={battleEvent}
+                localHumanPlayerId={localHumanPlayerId}
+                players={players}
+              />
+            )}
+          </View>
+        )}
+      <View
+        style={[
+          styles.fleetTooltip,
+          styles.structureTooltipCard,
+          { width: cardWidth, position: 'relative' },
+        ]}
+      >
+        <View style={[styles.fleetTooltipAccent, { backgroundColor: accentColor }]} />
+        <View style={styles.fleetTooltipBody}>
+          <View style={styles.fleetTooltipHeader}>
+            <View style={styles.structureTooltipTitleRow}>
+              <TurretIcon size={22} muted={underConstruction || isDestroyedRemnant} />
+              <Text style={styles.fleetTooltipShips} numberOfLines={1}>
+                {isDestroyedRemnant
+                  ? `Destroyed ${label}`
+                  : isLostRemnant
+                    ? `Lost ${label}`
+                    : label}
+              </Text>
+            </View>
+            <Pressable
+              style={styles.fleetTooltipClose}
+              onPress={() => {
+                if (!actionsArmed) {
+                  return;
+                }
+                onDismiss();
+              }}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss build info"
+            >
+              <Text style={styles.fleetTooltipCloseText}>✕</Text>
+            </Pressable>
+          </View>
+          {isDestroyedRemnant || isLostRemnant ? (
+            <>
+              <Text style={styles.structureTooltipBattle}>
+                {isDestroyedRemnant
+                  ? 'This build was destroyed after the fight.'
+                  : 'Enemy forces took this build.'}
+              </Text>
+              {progressLine !== null && (
+                <Text style={styles.structureTooltipProgress}>{progressLine}</Text>
+              )}
+            </>
+          ) : needsCaptureChoice ? (
+            <>
+              <Text style={styles.structureTooltipBattle}>
+                You captured this unfinished project.
+              </Text>
+              <Text style={styles.fleetTooltipTurns}>Under construction</Text>
+              {progressLine !== null && (
+                <Text style={styles.structureTooltipProgress}>{progressLine}</Text>
+              )}
+              <Text style={styles.structureTooltipProgress}>
+                {`${fighters} fighter${fighters === 1 ? '' : 's'}`}
+                {builders > 0
+                  ? ` · ${builders} builder${builders === 1 ? '' : 's'}`
+                  : ''}
+              </Text>
+              <StructureCaptureChoiceActions
+                site={tooltip.site}
+                onKeep={onKeepCapture}
+                onScrap={onScrapCapture}
+                compact
+              />
+            </>
+          ) : tooltip.site.complete ? (
+            <>
+              <Text style={styles.fleetTooltipTurns}>Complete</Text>
+              <Text style={styles.structureTooltipProgress}>
+                {fighters} fighter{fighters === 1 ? '' : 's'}
+                {builders > 0
+                  ? ` · ${builders} builder${builders === 1 ? '' : 's'}`
+                  : ''}
+              </Text>
+              {isOwned && (
+                <View style={styles.structureOverwhelmRow}>
+                  <Text style={[styles.structureTooltipProgress, styles.structureOverwhelmText]}>
+                    Overwhelm Threshold: {killCap}
+                  </Text>
+                  <ShipIcon size={14} />
+                </View>
+              )}
+              {showRangeAction && (
+                <Pressable
+                  style={[styles.modalBtn, styles.modalBtnSecondary, styles.structureRangeBtn]}
+                  onPress={() => {
+                    if (!actionsArmed) {
+                      return;
+                    }
+                    onShowRange?.();
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Show turret range"
+                >
+                  <Text style={styles.modalBtnSecondaryText}>Range</Text>
+                </Pressable>
+              )}
+            </>
+          ) : (
+            <>
+              <Text style={styles.fleetTooltipTurns}>Under construction</Text>
+              {progressLine !== null && (
+                <Text style={styles.structureTooltipProgress}>{progressLine}</Text>
+              )}
+              <Text style={styles.structureTooltipProgress}>
+                {fighters} fighter{fighters === 1 ? '' : 's'}
+                {builders > 0 || tooltip.site.builderCount > 0
+                  ? ` · ${builders > 0 ? builders : tooltip.site.builderCount} builder${
+                      (builders > 0 ? builders : tooltip.site.builderCount) === 1 ? '' : 's'
+                    }`
+                  : ' · no builders'}
+              </Text>
+            </>
+          )}
+        </View>
+        {Platform.OS === 'web' && !actionsArmed && (
+          <View pointerEvents="auto" style={styles.planetModalOpeningShield} />
         )}
       </View>
     </RNAnimated.View>
@@ -1517,7 +2399,11 @@ function screenToMapCoords(
   };
 }
 
-function formatDragDistanceLabel(origin: Planet, mapPixelX: number, mapPixelY: number): string {
+function formatDragDistanceLabel(
+  origin: { position: Position },
+  mapPixelX: number,
+  mapPixelY: number,
+): string {
   // Planet centers sit half a cell in from the cell corner. Dividing raw pixels
   // by the cell size shifts the finger by half a click on each axis.
   const fingerPosition = pixelToClick(mapPixelX, mapPixelY);
@@ -1547,9 +2433,162 @@ function findPlanetAtMapCoords(
   return best;
 }
 
+function findStructureAtMapCoords(
+  mapX: number,
+  mapY: number,
+  structures: SpaceStructure[],
+  scale: number,
+  hitRadius = Math.max(PLANET_SIZE / 2, PLANET_HIT_RADIUS / scale),
+): SpaceStructure | undefined {
+  let best: SpaceStructure | undefined;
+  let bestDist = Infinity;
+  for (const site of structures) {
+    const center = clickToPixel(site.position);
+    const dx = mapX - center.x;
+    const dy = mapY - center.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist <= hitRadius && dist < bestDist) {
+      bestDist = dist;
+      best = site;
+    }
+  }
+  return best;
+}
+
+function findStructureRemnantAtMapCoords(
+  mapX: number,
+  mapY: number,
+  remnants: StructureBattleRemnant[],
+  scale: number,
+  hitRadius = Math.max(PLANET_SIZE / 2, PLANET_HIT_RADIUS / scale),
+): StructureBattleRemnant | undefined {
+  let best: StructureBattleRemnant | undefined;
+  let bestDist = Infinity;
+  for (const remnant of remnants) {
+    const center = clickToPixel(remnant.position);
+    const dx = mapX - center.x;
+    const dy = mapY - center.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist <= hitRadius && dist < bestDist) {
+      bestDist = dist;
+      best = remnant;
+    }
+  }
+  return best;
+}
+
+function remnantAsStructureSite(remnant: StructureBattleRemnant): SpaceStructure {
+  return {
+    id: remnant.id,
+    kind: remnant.kind,
+    position: { x: remnant.position.x, y: remnant.position.y },
+    ownerId: remnant.victorId,
+    shipCount: 0,
+    builderCount: 0,
+    workDone: remnant.workDone,
+    workRequired: remnant.workRequired,
+    complete: remnant.complete,
+    capturedFromOwnerId: remnant.previousOwnerId,
+  };
+}
+
+/** Planet or build site under the finger — structures win ties when closer. */
+function findSendTargetAtMapCoords(
+  mapX: number,
+  mapY: number,
+  planets: Planet[],
+  structures: SpaceStructure[],
+  scale: number,
+  hitRadius = Math.max(PLANET_SIZE / 2, PLANET_HIT_RADIUS / scale),
+):
+  | { kind: 'planet'; target: Planet }
+  | { kind: 'structure'; target: SpaceStructure }
+  | undefined {
+  const planet = findPlanetAtMapCoords(mapX, mapY, planets, scale, hitRadius);
+  const structure = findStructureAtMapCoords(mapX, mapY, structures, scale, hitRadius);
+  if (planet === undefined && structure === undefined) {
+    return undefined;
+  }
+  if (planet === undefined) {
+    return { kind: 'structure', target: structure! };
+  }
+  if (structure === undefined) {
+    return { kind: 'planet', target: planet };
+  }
+  const planetDist = Math.hypot(
+    mapX - planetCenterPx(planet).x,
+    mapY - planetCenterPx(planet).y,
+  );
+  const structureDist = Math.hypot(
+    mapX - clickToPixel(structure.position).x,
+    mapY - clickToPixel(structure.position).y,
+  );
+  return structureDist <= planetDist
+    ? { kind: 'structure', target: structure }
+    : { kind: 'planet', target: planet };
+}
+
+function sendTargetVertex(
+  target: { kind: 'planet'; target: Planet } | { kind: 'structure'; target: SpaceStructure },
+): RouteVertex {
+  if (target.kind === 'planet') {
+    return {
+      x: target.target.position.x,
+      y: target.target.position.y,
+      planetId: target.target.id,
+    };
+  }
+  return {
+    x: target.target.position.x,
+    y: target.target.position.y,
+    structureId: target.target.id,
+  };
+}
+
+function sendTargetId(
+  target: { kind: 'planet'; target: Planet } | { kind: 'structure'; target: SpaceStructure },
+): string {
+  return target.target.id;
+}
+
+function sendTargetPosition(
+  target: { kind: 'planet'; target: Planet } | { kind: 'structure'; target: SpaceStructure },
+): Position {
+  return target.target.position;
+}
+
 /** Same target the tap uses, so a troop drag locks onto the planet under the finger. */
 function dragCatchRadius(scale: number): number {
   return Math.max(PLANET_SIZE / 2, PLANET_HIT_RADIUS / scale);
+}
+
+/** Drag origin for planet garrisons or space-structure garrisons. */
+type FleetDragOrigin = {
+  id: string;
+  position: Position;
+  shipCount: number;
+  builderCount: number;
+  name: string;
+};
+
+function fleetDragOriginFromPlanet(planet: Planet): FleetDragOrigin {
+  return {
+    id: planet.id,
+    position: planet.position,
+    shipCount: planet.shipCount,
+    builderCount: planet.builderCount ?? 0,
+    name: planet.name,
+  };
+}
+
+function fleetDragOriginFromStructure(site: SpaceStructure): FleetDragOrigin {
+  return {
+    id: site.id,
+    position: site.position,
+    shipCount: site.shipCount,
+    builderCount: site.builderCount,
+    name: spaceStructureLabel(site.kind),
+  };
 }
 
 function findFleetAtMapCoords(
@@ -1557,7 +2596,7 @@ function findFleetAtMapCoords(
   mapY: number,
   fleets: Fleet[],
   planets: Planet[],
-  scale: number,
+  _scale: number,
 ): Fleet | undefined {
   const hitRadius = FLEET_HIT_RADIUS;
   let best: Fleet | undefined;
@@ -1829,6 +2868,8 @@ const PlanetNode = React.memo(function PlanetNode({
   isDragOrigin,
   isBoxSelected,
   adjustedShipCount,
+  builderCount,
+  splitGarrison,
   hadBattleThisTurn,
   hasQueuedBuildThisTurn,
 }: {
@@ -1839,6 +2880,8 @@ const PlanetNode = React.memo(function PlanetNode({
   isDragOrigin: boolean;
   isBoxSelected: boolean;
   adjustedShipCount: number;
+  builderCount: number;
+  splitGarrison: boolean;
   hadBattleThisTurn: boolean;
   hasQueuedBuildThisTurn: boolean;
 }) {
@@ -1898,8 +2941,10 @@ const PlanetNode = React.memo(function PlanetNode({
   const classText = classLabelForPlanet(planet);
   const classLabelStyle = mapPlanetClassLabelStyle(size, circleBorderWidth, isOwned, classText);
   const scoutedEnemy = planet.fogSight === 'scouted' && planet.owner !== 'neutral';
-  const showShipCount = scoutedEnemy || (isOwned && adjustedShipCount > 0);
-  const shipLabel = planet.fogSight === 'scouted' ? planet.shipCount : adjustedShipCount;
+  const fighterCount = planet.fogSight === 'scouted' ? planet.shipCount : adjustedShipCount;
+  const showShipCount = scoutedEnemy || (isOwned && fighterCount > 0);
+  const showSplitGarrison =
+    splitGarrison && (scoutedEnemy || isOwned) && (fighterCount > 0 || builderCount > 0);
 
   const showEnemyName =
     !isOwned && planet.fogSight === 'scouted' && planet.owner !== 'neutral';
@@ -1951,18 +2996,44 @@ const PlanetNode = React.memo(function PlanetNode({
           <Text style={classLabelStyle}>{displayPlanetClass(classText)}</Text>
         </View>
       )}
-      {showShipCount && (
-        <Text
+      {showSplitGarrison ? (
+        <View
+          pointerEvents="none"
           style={[
-            styles.shipCountLabel,
+            styles.garrisonStack,
             {
               left: circleLeft + size - SHIP_COUNT_RIGHT_INSET,
               top: circleTop - SHIP_COUNT_ABOVE_GAP - SHIP_COUNT_FONT_SIZE,
             },
           ]}
         >
-          {shipLabel}
-        </Text>
+          {fighterCount > 0 && (
+            <View style={styles.garrisonRow}>
+              <Text style={styles.garrisonCount}>{fighterCount}</Text>
+              <ShipIcon size={GARRISON_ICON_SIZE} />
+            </View>
+          )}
+          {builderCount > 0 && (
+            <View style={[styles.garrisonRow, fighterCount > 0 && styles.garrisonRowBelow]}>
+              <Text style={styles.garrisonCount}>{builderCount}</Text>
+              <BuilderIcon size={GARRISON_ICON_SIZE} />
+            </View>
+          )}
+        </View>
+      ) : (
+        showShipCount && (
+          <Text
+            style={[
+              styles.shipCountLabel,
+              {
+                left: circleLeft + size - SHIP_COUNT_RIGHT_INSET,
+                top: circleTop - SHIP_COUNT_ABOVE_GAP - SHIP_COUNT_FONT_SIZE,
+              },
+            ]}
+          >
+            {fighterCount}
+          </Text>
+        )
       )}
       {isOwned && planetOutputMultiplier(planet) > 1 && (
         <Text
@@ -2044,6 +3115,40 @@ function fleetShipRotationDeg(cx: number, cy: number, towardX: number, towardY: 
   return (Math.atan2(dx, -dy) * 180) / Math.PI;
 }
 
+function FleetShipSprite({
+  cx,
+  cy,
+  rotationDeg,
+  size,
+  kind,
+  opacity = 1,
+}: {
+  cx: number;
+  cy: number;
+  rotationDeg: number;
+  size: number;
+  kind: 'fighter' | 'builder';
+  opacity?: number;
+}) {
+  const half = size / 2;
+  return (
+    <G transform={`rotate(${rotationDeg}, ${cx}, ${cy})`} opacity={opacity}>
+      {kind === 'builder' ? (
+        <BuilderShipGlyph x={cx - half} y={cy - half} size={size} />
+      ) : (
+        <SvgImage
+          x={cx - half}
+          y={cy - half}
+          width={size}
+          height={size}
+          href={SPACE_SHIP_IMAGE}
+          preserveAspectRatio="xMidYMid meet"
+        />
+      )}
+    </G>
+  );
+}
+
 function FleetShipMarker({
   cx,
   cy,
@@ -2051,6 +3156,8 @@ function FleetShipMarker({
   towardY,
   size,
   opacity = 1,
+  shipCount = 1,
+  builderCount = 0,
 }: {
   cx: number;
   cy: number;
@@ -2058,19 +3165,25 @@ function FleetShipMarker({
   towardY: number;
   size: number;
   opacity?: number;
+  shipCount?: number;
+  builderCount?: number;
 }) {
-  const half = size / 2;
-  const rotation = fleetShipRotationDeg(cx, cy, towardX, towardY);
+  const builders = builderCount ?? 0;
+  const rotationDeg = fleetShipRotationDeg(cx, cy, towardX, towardY);
+  const icons = fleetIconCenters(cx, cy, towardX, towardY, size, shipCount, builders);
+  const spriteSize = shipCount > 0 && builders > 0 ? size * 0.82 : size;
   return (
-    <G transform={`rotate(${rotation}, ${cx}, ${cy})`} opacity={opacity}>
-      <SvgImage
-        x={cx - half}
-        y={cy - half}
-        width={size}
-        height={size}
-        href={SPACE_SHIP_IMAGE}
-        preserveAspectRatio="xMidYMid meet"
-      />
+    <G opacity={opacity}>
+      {icons.map((icon) => (
+        <FleetShipSprite
+          key={icon.kind}
+          cx={icon.x}
+          cy={icon.y}
+          rotationDeg={rotationDeg}
+          size={spriteSize}
+          kind={icon.kind}
+        />
+      ))}
     </G>
   );
 }
@@ -2112,6 +3225,7 @@ function StarfieldLayer({
 function FleetLayer({
   fleets,
   planets,
+  spaceStructures = [],
   queuedOrders,
   scheduledMovements,
   humanPlayerId,
@@ -2121,9 +3235,12 @@ function FleetLayer({
   mapPixelHeight,
   pathVertices,
   dragHighlightFleetId,
+  dragOriginId,
+  dragHoverId,
 }: {
   fleets: Fleet[];
   planets: Planet[];
+  spaceStructures?: SpaceStructure[];
   queuedOrders: PendingFleet[];
   scheduledMovements: ScheduledMovement[];
   humanPlayerId: string;
@@ -2134,6 +3251,8 @@ function FleetLayer({
   pathVertices?: RouteVertex[];
   /** Fleet currently being dragged onto a new route, so its glow brightens. */
   dragHighlightFleetId?: string;
+  dragOriginId?: string | null;
+  dragHoverId?: string | null;
 }) {
   return (
     <Svg
@@ -2231,8 +3350,13 @@ function FleetLayer({
         if (click === null) {
           return null;
         }
+        // Troops on a friendly build site are the site garrison — don't also draw a stack.
+        if (spaceStructures.some((site) => isFleetParkedOnStructure(fleet, site))) {
+          return null;
+        }
         const originPlanet = planets.find((p) => p.id === fleet.originPlanetId);
         const destPlanet = planets.find((p) => p.id === fleet.destinationPlanetId);
+        const destStructure = spaceStructures.find((site) => site.id === fleet.destinationPlanetId);
         const marker = clickToPixel(click);
         const x = marker.x;
         const y = marker.y;
@@ -2242,6 +3366,7 @@ function FleetLayer({
             order.stops !== undefined &&
             order.stops.length > 0,
         );
+        const splitTotals = queuedSplitTotals(fleet.id, queuedOrders);
         const holdQueued = queuedOrders.some((order) => order.holdFleetId === fleet.id);
         const replacingCourse = redirectOrder !== undefined || holdQueued;
         let destX = x;
@@ -2272,6 +3397,10 @@ function FleetLayer({
               remainingPixels.push(clickToPixel(fleet.course.vertices[index]));
             }
           }
+        } else if (!replacingCourse && destStructure !== undefined) {
+          const destCenter = clickToPixel(destStructure.position);
+          destX = destCenter.x;
+          destY = destCenter.y;
         } else if (
           !replacingCourse &&
           destPlanet !== undefined &&
@@ -2281,10 +3410,13 @@ function FleetLayer({
           destX = destCenter.x;
           destY = destCenter.y;
         }
+        const displayShipCount = Math.max(0, fleet.shipCount - splitTotals.ships);
+        const displayBuilderCount = Math.max(
+          0,
+          (fleet.builderCount ?? 0) - splitTotals.builders,
+        );
         const baseColor = getPlayerColor(fleet.ownerId, humanPlayerId, players);
         const color = fleet.ownerId === humanPlayerId ? FLEET_MOTION_COLOR : baseColor;
-        const splitShips = queuedSplitShips(fleet.id, queuedOrders);
-        const displayShipCount = Math.max(0, fleet.shipCount - splitShips);
         const stationary = fleet.holding === true || holdQueued;
         // Holding fleets normally have no course line, but a queued redirect
         // should show the same dotted path as an in-transit ship.
@@ -2292,7 +3424,7 @@ function FleetLayer({
           fleet.ownerId === viewingPlayerId &&
           (!stationary || redirectOrder !== undefined);
         const labelColor = stationary || showDestinationLine ? color : ENEMY_PLANET_COLOR;
-        const showRemainderMarker = displayShipCount > 0;
+        const showRemainderMarker = displayShipCount > 0 || displayBuilderCount > 0;
 
         return (
           <G key={fleet.id}>
@@ -2346,11 +3478,21 @@ function FleetLayer({
                   towardX={destX}
                   towardY={destY}
                   size={FLEET_SHIP_SIZE}
+                  shipCount={displayShipCount}
+                  builderCount={displayBuilderCount}
                 />
                 {fleet.ownerId !== humanPlayerId && (
                   <SvgText
-                    x={x + FLEET_MARKER_TEXT_OFFSET_X}
-                    y={y - FLEET_MARKER_TEXT_OFFSET_Y - FLEET_IN_TRANSIT_FONT_SIZE - 1}
+                    x={x + FLEET_SHIP_SIZE / 2 + FLEET_MARKER_TEXT_OFFSET_X}
+                    y={
+                      y -
+                      FLEET_MARKER_TEXT_OFFSET_Y -
+                      FLEET_IN_TRANSIT_FONT_SIZE -
+                      1 -
+                      (displayBuilderCount > 0 && displayShipCount > 0
+                        ? FLEET_IN_TRANSIT_FONT_SIZE + 2
+                        : 0)
+                    }
                     fill={labelColor}
                     fontSize={Math.max(8, FLEET_IN_TRANSIT_FONT_SIZE - 1)}
                     fontWeight="700"
@@ -2358,15 +3500,17 @@ function FleetLayer({
                     {getOwnerName(fleet.ownerId, players)}
                   </SvgText>
                 )}
-                <SvgText
-                  x={x + FLEET_MARKER_TEXT_OFFSET_X}
-                  y={y - FLEET_MARKER_TEXT_OFFSET_Y}
+                <FleetCargoCounts
+                  cx={x}
+                  cy={y}
+                  towardX={destX}
+                  towardY={destY}
+                  size={FLEET_SHIP_SIZE}
+                  shipCount={displayShipCount}
+                  builderCount={displayBuilderCount}
                   fill={labelColor}
                   fontSize={FLEET_IN_TRANSIT_FONT_SIZE}
-                  fontWeight="700"
-                >
-                  {displayShipCount}
-                </SvgText>
+                />
               </>
             )}
           </G>
@@ -2387,20 +3531,28 @@ function FleetLayer({
           const splitFleetPos =
             splitFleet !== undefined ? fleetMapPosition(splitFleet, planets) : null;
           const originPlanet = planets.find((p) => p.id === order.fromPlanetId);
+          const originStructure = spaceStructures.find((site) => site.id === order.fromPlanetId);
           const destPlanet = planets.find((p) => p.id === order.toPlanetId);
+          const destStructure = spaceStructures.find((site) => site.id === order.toPlanetId);
           const firstStop = order.stops?.[0];
-          const originPos = splitFleetPos ?? originPlanet?.position;
+          const originPos =
+            splitFleetPos ?? originPlanet?.position ?? originStructure?.position;
           if (
             originPos === undefined ||
             originPos === null ||
-            (destPlanet === undefined && firstStop === undefined)
+            (destPlanet === undefined &&
+              destStructure === undefined &&
+              firstStop === undefined)
           ) {
             return null;
           }
           const originCenter = clickToPixel(originPos);
-          const destCenter = destPlanet !== undefined
-            ? planetCenterPx(destPlanet)
-            : clickToPixel(firstStop!);
+          const destCenter =
+            destPlanet !== undefined
+              ? planetCenterPx(destPlanet)
+              : destStructure !== undefined
+                ? clickToPixel(destStructure.position)
+                : clickToPixel(firstStop!);
           const dx = destCenter.x - originCenter.x;
           const dy = destCenter.y - originCenter.y;
           const length = Math.sqrt(dx * dx + dy * dy);
@@ -2437,16 +3589,20 @@ function FleetLayer({
                 towardY={destCenter.y}
                 size={FLEET_SHIP_SIZE}
                 opacity={0.7}
+                shipCount={order.shipCount}
+                builderCount={order.builderCount}
               />
-              <SvgText
-                x={dotX + FLEET_MARKER_TEXT_OFFSET_X}
-                y={dotY - FLEET_MARKER_TEXT_OFFSET_Y}
+              <FleetCargoCounts
+                cx={dotX}
+                cy={dotY}
+                towardX={destCenter.x}
+                towardY={destCenter.y}
+                size={FLEET_SHIP_SIZE}
+                shipCount={order.shipCount}
+                builderCount={order.builderCount}
                 fill={FLEET_MOTION_COLOR}
                 fontSize={FLEET_MARKER_FONT_SIZE}
-                fontWeight="700"
-              >
-                {order.shipCount}
-              </SvgText>
+              />
             </G>
           );
         })}
@@ -2481,6 +3637,7 @@ export default function GameScreen() {
   const cancelBuildOrder = useGameStore((s) => s.cancelBuildOrder);
   const demolishBuilding = useGameStore((s) => s.demolishBuilding);
   const setProductionSlider = useGameStore((s) => s.setProductionSlider);
+  const setPlanetBuildPlan = useGameStore((s) => s.setPlanetBuildPlan);
   const setProductionSliders = useGameStore((s) => s.setProductionSliders);
   const upsertScheduledMovement = useGameStore((s) => s.upsertScheduledMovement);
   const scheduleSendAll = useGameStore((s) => s.scheduleSendAll);
@@ -2488,6 +3645,11 @@ export default function GameScreen() {
   const cancelScheduledMovementsFromPlanets = useGameStore(
     (s) => s.cancelScheduledMovementsFromPlanets,
   );
+  const holdFleet = useGameStore((s) => s.holdFleet);
+  const absorbHoldingFleetsAtStructures = useGameStore((s) => s.absorbHoldingFleetsAtStructures);
+  const startSpaceBuild = useGameStore((s) => s.startSpaceBuild);
+  const keepSpaceStructure = useGameStore((s) => s.keepSpaceStructure);
+  const scrapSpaceStructure = useGameStore((s) => s.scrapSpaceStructure);
   const { currentUser } = useAuthStore();
   const activeGameId = useGameStore((s) => s.activeGameId);
   const activeRecord = useGameStore((s) => {
@@ -2551,7 +3713,7 @@ export default function GameScreen() {
   const directFleetDragRef = useRef(false);
   const fleetDragActivatedRef = useRef(false);
   const measureDragActivatedRef = useRef(false);
-  const fleetDragOriginPlanetRef = useRef<Planet | null>(null);
+  const fleetDragOriginPlanetRef = useRef<FleetDragOrigin | null>(null);
   const measureOriginPlanetRef = useRef<Planet | null>(null);
   const [outOfRangeMessage, setOutOfRangeMessage] = useState(false);
   const [showResearchModal, setShowResearchModal] = useState(false);
@@ -2573,6 +3735,28 @@ export default function GameScreen() {
     absX: number;
     absY: number;
   } | null>(null);
+  const [spaceBuildFleetId, setSpaceBuildFleetId] = useState<string | null>(null);
+  const [spaceBuildError, setSpaceBuildError] = useState<string | null>(null);
+  const [structureTooltip, setStructureTooltip] = useState<{
+    site: SpaceStructure;
+    remnant?: StructureBattleRemnant;
+    absX: number;
+    absY: number;
+  } | null>(null);
+  /** Owned turret whose range stays visible after the Range button dismisses the popup. */
+  const [pinnedTurretRangeId, setPinnedTurretRangeId] = useState<string | null>(null);
+  // Same ghost-click guard as the planet modal: map taps open this from pointerup,
+  // and the matching click would otherwise hit the backdrop and close it.
+  const spaceBuildModalPressLockedRef = useRef(false);
+  const [spaceBuildModalArmed, setSpaceBuildModalArmed] = useState(Platform.OS !== 'web');
+  // Map turret taps open this overlay from pointerup; swallow the matching click so
+  // Range / Keep / Scrap under the cursor cannot fire on the same press.
+  const structureTooltipPressLockedRef = useRef(false);
+  const [structureTooltipArmed, setStructureTooltipArmed] = useState(Platform.OS !== 'web');
+  const structureTooltipOpenKey =
+    structureTooltip === null
+      ? null
+      : `${structureTooltip.site.id}:${structureTooltip.remnant?.outcome ?? 'live'}`;
   const [editingOrderIndex, setEditingOrderIndex] = useState<number | null>(null);
   const [isEditingFleetShipCount, setIsEditingFleetShipCount] = useState(false);
   const [fleetShipCountDraft, setFleetShipCountDraft] = useState('');
@@ -2596,6 +3780,10 @@ export default function GameScreen() {
   // Web-only. Stays false until the gesture that opened the planet modal has
   // finished its click, so an invisible shield can sit above the buttons.
   const [planetModalArmed, setPlanetModalArmed] = useState(Platform.OS !== 'web');
+  const [deferBuildOrder, setDeferBuildOrder] = useState(false);
+  useEffect(() => {
+    setDeferBuildOrder(false);
+  }, [selectedPlanetId]);
   const [mapViewportSize, setMapViewportSize] = useState({ width: 0, height: 0 });
   const [canAdvanceAi, setCanAdvanceAi] = useState(false);
 
@@ -2685,13 +3873,25 @@ export default function GameScreen() {
     }
     if (selectedPlanetId !== null) {
       const p = gameState.map.planets.find((pl) => pl.id === selectedPlanetId);
-      if (p === undefined || (p.owner !== viewingPlayerId && p.fogSight !== 'scouted')) {
+      if (p === undefined) {
         selectPlanet(null);
+      } else if (p.owner !== viewingPlayerId) {
+        const allowForeign =
+          p.fogSight === 'scouted' ||
+          normalizeVisibility(gameState.visibility) === 'classic';
+        if (!allowForeign) {
+          selectPlanet(null);
+        }
       }
     }
     if (dragOriginPlanetId !== null && !fleetDragActivatedRef.current) {
       const p = gameState.map.planets.find((pl) => pl.id === dragOriginPlanetId);
-      if (p === undefined || p.owner !== viewingPlayerId) {
+      const site = (gameState.spaceStructures ?? []).find(
+        (structure) => structure.id === dragOriginPlanetId,
+      );
+      const ownsPlanet = p !== undefined && p.owner === viewingPlayerId;
+      const ownsSite = site !== undefined && site.ownerId === viewingPlayerId;
+      if (!ownsPlanet && !ownsSite) {
         setDragOriginPlanetId(null);
         setDragFingerLocal(null);
       }
@@ -2720,11 +3920,26 @@ export default function GameScreen() {
     [gameState?.seed, gameState?.map.width, gameState?.map.height],
   );
 
+  // Clear fleets that parked on a turret instead of merging into its garrison.
+  useEffect(() => {
+    if (gameState === null || (gameState.spaceStructures ?? []).length === 0) {
+      return;
+    }
+    absorbHoldingFleetsAtStructures();
+  }, [
+    absorbHoldingFleetsAtStructures,
+    gameState?.fleets,
+    gameState?.spaceStructures,
+    gameState,
+  ]);
+
   const humanCombatEvents = useMemo((): HumanCombatTurnEvent[] => {
     const archiveEvents = playerBattleArchiveByPlayerId[localHumanPlayerId ?? ''] ?? [];
     return archiveEvents.filter(
       (e): e is HumanCombatTurnEvent =>
-        e.kind === 'combat' || e.kind === 'multiway_combat',
+        e.kind === 'combat' ||
+        e.kind === 'multiway_combat' ||
+        e.kind === 'turret_defense',
     );
   }, [playerBattleArchiveByPlayerId, localHumanPlayerId]);
 
@@ -2751,15 +3966,23 @@ export default function GameScreen() {
     playerTurnReportByPlayerId[localHumanPlayerId ?? ''] ?? [];
 
   const humanCombatByPlanetKey = useMemo(() => {
-    const byKey = new Map<string, HumanCombatTurnEvent>();
+    const byKey = new Map<string, CombatTurnEvent | MultiwayCombatTurnEvent>();
     for (const event of humanCombatEvents) {
+      if (event.kind === 'turret_defense') {
+        continue;
+      }
       byKey.set(event.planetId ?? event.planetName, event);
     }
     return byKey;
   }, [humanCombatEvents]);
 
   const battlePlanetKeys = useMemo(
-    () => new Set(humanCombatEvents.map((event) => event.planetId ?? event.planetName)),
+    () =>
+      new Set(
+        humanCombatEvents
+          .filter((event) => event.kind !== 'turret_defense')
+          .map((event) => event.planetId ?? event.planetName),
+      ),
     [humanCombatEvents],
   );
 
@@ -2840,8 +4063,24 @@ export default function GameScreen() {
   useEffect(() => {
     setDontAskAgainForfeit(false);
   }, [gameState?.currentPlayerId]);
+  const pendingCaptureSites = useMemo(
+    () =>
+      (gameState?.spaceStructures ?? []).filter(
+        (site) =>
+          site.awaitingCaptureChoice === true &&
+          localHumanPlayerId !== undefined &&
+          site.ownerId === localHumanPlayerId,
+      ),
+    [gameState?.spaceStructures, localHumanPlayerId],
+  );
+  const pendingCaptureSiteIds = useMemo(
+    () => new Set(pendingCaptureSites.map((site) => site.id)),
+    [pendingCaptureSites],
+  );
+  const hasBattleReportContent =
+    sortedBattleReportEvents.length > 0 || pendingCaptureSites.length > 0;
   const shouldAutoShowBattleReport =
-    sortedBattleReportEvents.length > 0 &&
+    hasBattleReportContent &&
     !isSubmittingTurn &&
     !lockScreenBlocksBattleReport &&
     currentBattleReportTurnKey !== null &&
@@ -2849,7 +4088,7 @@ export default function GameScreen() {
       currentBattleReportTurnKey;
   const showBattleReportOverlay =
     !isSubmittingTurn &&
-    sortedBattleReportEvents.length > 0 &&
+    hasBattleReportContent &&
     (shouldAutoShowBattleReport || battleReportForcedOpen);
 
   useEffect(() => {
@@ -2857,13 +4096,18 @@ export default function GameScreen() {
   }, [currentBattleReportTurnKey]);
 
   useEffect(() => {
-    if (
-      planetBattleReportName !== null &&
-      !battlePlanetKeys.has(planetBattleReportName)
-    ) {
+    if (planetBattleReportName === null) {
+      return;
+    }
+    const stillHasBattle =
+      battlePlanetKeys.has(planetBattleReportName) ||
+      humanCombatEvents.some(
+        (event) => (event.planetId ?? event.planetName) === planetBattleReportName,
+      );
+    if (!stillHasBattle) {
       setPlanetBattleReportName(null);
     }
-  }, [battlePlanetKeys, planetBattleReportName]);
+  }, [battlePlanetKeys, humanCombatEvents, planetBattleReportName]);
 
   const selectedPlanet = useMemo(
     () => gameState?.map.planets.find((p) => p.id === selectedPlanetId),
@@ -2872,7 +4116,10 @@ export default function GameScreen() {
 
   const activePlanetBattleEvent =
     planetBattleReportName !== null
-      ? humanCombatByPlanetKey.get(planetBattleReportName)
+      ? (humanCombatByPlanetKey.get(planetBattleReportName) ??
+        humanCombatEvents.find(
+          (event) => (event.planetId ?? event.planetName) === planetBattleReportName,
+        ))
       : undefined;
 
   const activePlanetBattleOutcome =
@@ -2906,6 +4153,14 @@ export default function GameScreen() {
     setFleetTooltip(null);
   }, []);
 
+  const dismissSpaceBuildModal = useCallback(() => {
+    if (spaceBuildModalPressLockedRef.current) {
+      return;
+    }
+    setSpaceBuildFleetId(null);
+    setSpaceBuildError(null);
+  }, []);
+
   const dismissPlanetDetail = useCallback(() => {
     if (planetModalPressLockedRef.current) {
       return;
@@ -2929,6 +4184,7 @@ export default function GameScreen() {
       if (position === null) {
         return undefined;
       }
+      // Modal max is remaining cargo after other peels already queued from this fleet.
       const otherPeels = queuedOrders.filter(
         (order, index) =>
           order.splitFleetId === fleet.id && index !== editingOrderIndex,
@@ -2939,20 +4195,48 @@ export default function GameScreen() {
         name: fleet.holding === true ? 'Holding' : 'In flight',
         position,
         shipCount: remaining.shipCount,
+        builderCount: remaining.builderCount ?? 0,
       };
     }
-    return gameState.map.planets.find((p) => p.id === pendingFleet.fromPlanetId);
-  }, [
-    editingOrderIndex,
-    gameState,
-    pendingFleet,
-    queuedOrders,
-  ]);
+    const planet = gameState.map.planets.find((p) => p.id === pendingFleet.fromPlanetId);
+    if (planet !== undefined) {
+      return planet;
+    }
+    const site = (gameState.spaceStructures ?? []).find(
+      (structure) => structure.id === pendingFleet.fromPlanetId,
+    );
+    if (site === undefined) {
+      return undefined;
+    }
+    return {
+      id: site.id,
+      name: spaceStructureLabel(site.kind),
+      position: site.position,
+      shipCount: site.shipCount,
+      builderCount: site.builderCount,
+    };
+  }, [gameState, pendingFleet, queuedOrders, editingOrderIndex]);
 
-  const pendingDestPlanet = useMemo(
-    () => gameState?.map.planets.find((p) => p.id === pendingFleet?.toPlanetId),
-    [gameState?.map.planets, pendingFleet?.toPlanetId],
-  );
+  const pendingDestPlanet = useMemo(() => {
+    if (pendingFleet === null || gameState === null) {
+      return undefined;
+    }
+    const planet = gameState.map.planets.find((p) => p.id === pendingFleet.toPlanetId);
+    if (planet !== undefined) {
+      return planet;
+    }
+    const site = (gameState.spaceStructures ?? []).find(
+      (structure) => structure.id === pendingFleet.toPlanetId,
+    );
+    if (site === undefined) {
+      return undefined;
+    }
+    return {
+      id: site.id,
+      name: spaceStructureLabel(site.kind),
+      position: site.position,
+    };
+  }, [gameState, pendingFleet]);
 
   const scheduledMovements = gameState?.scheduledMovements ?? [];
 
@@ -3032,6 +4316,17 @@ export default function GameScreen() {
       planetOutputMultiplier(selectedPlanet),
     );
   }, [selectedPlanet, selectedPlanetActiveFactories]);
+  const totalAnnihilation = isTotalAnnihilation(gameState?.gameType);
+  const showBuildOrder =
+    totalAnnihilation &&
+    !showingAiObserver &&
+    selectedPlanet !== undefined &&
+    selectedPlanetActiveFactories > 0 &&
+    selectedPlanet.productionSlider > 0 &&
+    !deferBuildOrder;
+  const wholeBuildTime = Math.floor(
+    (selectedPlanet?.troopAccumulator ?? 0) + selectedPlanetLiveOutput.troops,
+  );
   const selectedRoundNumber = gameState?.roundNumber ?? -1;
   const selectedPlanetCommittedBuildings = useMemo(
     () =>
@@ -3112,8 +4407,9 @@ export default function GameScreen() {
           gameState.map,
           localHumanPlayerId,
           gameState.roundNumber,
+          gameState.gameType,
         )
-      : { troops: 0, gold: 0, research: 0 };
+      : { troops: 0, builders: 0, gold: 0, research: 0 };
 
   const currentRound = gameState?.roundNumber ?? 0;
 
@@ -3295,6 +4591,16 @@ export default function GameScreen() {
     }
     return map;
   }, [queuedOrders]);
+  const queuedBuildersPerPlanet = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const order of queuedOrders) {
+      if (isBuildOrder(order) || !isLaunchOrder(order)) {
+        continue;
+      }
+      map[order.fromPlanetId] = (map[order.fromPlanetId] ?? 0) + (order.builderCount ?? 0);
+    }
+    return map;
+  }, [queuedOrders]);
 
   const shipsAlreadyQueued = queuedOrders
     .filter(
@@ -3304,11 +4610,28 @@ export default function GameScreen() {
         o.fromPlanetId === pendingFleet?.fromPlanetId &&
         i !== editingOrderIndex,
     )
-    .reduce((sum, o) => sum + o.shipCount, 0);
+    .reduce((sum, order) => sum + order.shipCount, 0);
+  const buildersAlreadyQueued = queuedOrders
+    .filter(
+      (order, index) =>
+        !isBuildOrder(order) &&
+        isLaunchOrder(order) &&
+        order.fromPlanetId === pendingFleet?.fromPlanetId &&
+        index !== editingOrderIndex,
+    )
+    .reduce((sum, order) => sum + (order.builderCount ?? 0), 0);
   const modalMaxShips =
-    pendingOriginPlanet !== undefined
-      ? Math.max(0, pendingOriginPlanet.shipCount - shipsAlreadyQueued)
-      : 0;
+    pendingFleet?.splitFleetId !== undefined && pendingOriginPlanet !== undefined
+      ? pendingOriginPlanet.shipCount
+      : pendingOriginPlanet !== undefined
+        ? Math.max(0, pendingOriginPlanet.shipCount - shipsAlreadyQueued)
+        : 0;
+  const modalMaxBuilders =
+    pendingFleet?.splitFleetId !== undefined && pendingOriginPlanet !== undefined
+      ? pendingOriginPlanet.builderCount ?? 0
+      : pendingOriginPlanet !== undefined
+        ? Math.max(0, (pendingOriginPlanet.builderCount ?? 0) - buildersAlreadyQueued)
+        : 0;
 
   useEffect(() => {
     if (pendingFleet === null) {
@@ -3468,7 +4791,6 @@ export default function GameScreen() {
   const mapWidthSV = useSharedValue(1);
   const mapHeightSV = useSharedValue(1);
   const isFleetDragging = useSharedValue(false);
-  const isScrollModeSV = useSharedValue(false);
   // True while a redirect or extra path point is waiting for the next drag,
   // so that drag moves the route instead of the map.
   const isPathExtending = useSharedValue(false);
@@ -3482,7 +4804,7 @@ export default function GameScreen() {
       localHumanPlayerId === undefined ||
       gameState.status !== 'active' ||
       gameState.currentPlayerId !== localHumanPlayerId ||
-      !flexibleMovementEnabled(gameState.flexibleMovement)
+      !flexibleMovementEnabled(gameState.flexibleMovement, gameState.gameType)
     ) {
       ownFleetDragMarkers.value = [];
       return;
@@ -3502,6 +4824,7 @@ export default function GameScreen() {
   }, [gameState, localHumanPlayerId, ownFleetDragMarkers]);
 
   // Box-select shared values (accessible from gesture worklets)
+  const isScrollModeSV = useSharedValue(false);
   const isBoxSelectModeSV = useSharedValue(false);
   // true only while the finger is actively drawing the selection rectangle
   const isBoxSelecting = useSharedValue(false);
@@ -3646,6 +4969,147 @@ export default function GameScreen() {
 
     return release;
   }, [selectedPlanetId]);
+
+  useLayoutEffect(() => {
+    if (spaceBuildFleetId === null) {
+      spaceBuildModalPressLockedRef.current = false;
+      setSpaceBuildModalArmed(Platform.OS !== 'web');
+      return;
+    }
+
+    spaceBuildModalPressLockedRef.current = true;
+    if (Platform.OS !== 'web') {
+      const releaseTimer = setTimeout(() => {
+        spaceBuildModalPressLockedRef.current = false;
+        setSpaceBuildModalArmed(true);
+      }, 350);
+      return () => clearTimeout(releaseTimer);
+    }
+
+    let released = false;
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+    let removePointerEnd = () => {};
+
+    const swallowOpeningClick = (event: Event) => {
+      if (!spaceBuildModalPressLockedRef.current) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    };
+
+    const release = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      if (releaseTimer !== null) {
+        clearTimeout(releaseTimer);
+      }
+      removePointerEnd();
+      window.removeEventListener('click', swallowOpeningClick, true);
+      spaceBuildModalPressLockedRef.current = false;
+    };
+
+    window.addEventListener('click', swallowOpeningClick, true);
+
+    const releaseAfterOpeningClick = () => {
+      releaseTimer = setTimeout(() => {
+        release();
+        setSpaceBuildModalArmed(true);
+      }, 0);
+    };
+
+    if (primaryPointerDownCountRef.current > 0) {
+      const onPointerEnd = () => {
+        removePointerEnd();
+        releaseAfterOpeningClick();
+      };
+      window.addEventListener('pointerup', onPointerEnd, true);
+      window.addEventListener('mouseup', onPointerEnd, true);
+      window.addEventListener('pointercancel', onPointerEnd, true);
+      removePointerEnd = () => {
+        window.removeEventListener('pointerup', onPointerEnd, true);
+        window.removeEventListener('mouseup', onPointerEnd, true);
+        window.removeEventListener('pointercancel', onPointerEnd, true);
+      };
+    } else {
+      releaseAfterOpeningClick();
+    }
+
+    return release;
+  }, [spaceBuildFleetId]);
+
+  useLayoutEffect(() => {
+    if (structureTooltipOpenKey === null) {
+      structureTooltipPressLockedRef.current = false;
+      setStructureTooltipArmed(Platform.OS !== 'web');
+      return;
+    }
+
+    structureTooltipPressLockedRef.current = true;
+    setStructureTooltipArmed(false);
+    if (Platform.OS !== 'web') {
+      const releaseTimer = setTimeout(() => {
+        structureTooltipPressLockedRef.current = false;
+        setStructureTooltipArmed(true);
+      }, 350);
+      return () => clearTimeout(releaseTimer);
+    }
+
+    let released = false;
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+    let removePointerEnd = () => {};
+
+    const swallowOpeningClick = (event: Event) => {
+      if (!structureTooltipPressLockedRef.current) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    };
+
+    const release = () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      if (releaseTimer !== null) {
+        clearTimeout(releaseTimer);
+      }
+      removePointerEnd();
+      window.removeEventListener('click', swallowOpeningClick, true);
+      structureTooltipPressLockedRef.current = false;
+    };
+
+    window.addEventListener('click', swallowOpeningClick, true);
+
+    const releaseAfterOpeningClick = () => {
+      releaseTimer = setTimeout(() => {
+        release();
+        setStructureTooltipArmed(true);
+      }, 0);
+    };
+
+    if (primaryPointerDownCountRef.current > 0) {
+      const onPointerEnd = () => {
+        removePointerEnd();
+        releaseAfterOpeningClick();
+      };
+      window.addEventListener('pointerup', onPointerEnd, true);
+      window.addEventListener('mouseup', onPointerEnd, true);
+      window.addEventListener('pointercancel', onPointerEnd, true);
+      removePointerEnd = () => {
+        window.removeEventListener('pointerup', onPointerEnd, true);
+        window.removeEventListener('mouseup', onPointerEnd, true);
+        window.removeEventListener('pointercancel', onPointerEnd, true);
+      };
+    } else {
+      releaseAfterOpeningClick();
+    }
+
+    return release;
+  }, [structureTooltipOpenKey]);
 
   useEffect(() => {
     if (gameState === null) {
@@ -3963,24 +5427,46 @@ export default function GameScreen() {
         setPathDraft(null);
         setPathLineFrom(null);
         setFleetTooltip(null);
+        setStructureTooltip(null);
         dismissPlanetDetail();
       }
     },
     [cancelDrag, dismissPlanetDetail, exitBoxSelect, isScrollModeSV],
   );
 
-  const prevScrollGameIdRef = useRef<string | null>(null);
+  // Game screen is reused across matches (`getId={() => 'game'}`). Clear local
+  // gesture/UI state whenever the active match changes so a prior box-select,
+  // path draft, or drag cannot swallow taps on the new map.
+  const prevInteractionGameIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (activeGameId === null) {
-      prevScrollGameIdRef.current = null;
+      prevInteractionGameIdRef.current = null;
       return;
     }
-    if (prevScrollGameIdRef.current === activeGameId) {
+    if (prevInteractionGameIdRef.current === activeGameId) {
       return;
     }
-    prevScrollGameIdRef.current = activeGameId;
+    prevInteractionGameIdRef.current = activeGameId;
     setScrollModeEnabled(false);
-  }, [activeGameId, setScrollModeEnabled]);
+    exitBoxSelect();
+    cancelDrag();
+    pathDraftRef.current = null;
+    pathExtendFromRef.current = null;
+    setPathDraft(null);
+    setPathLineFrom(null);
+    setFleetTooltip(null);
+    setStructureTooltip(null);
+    setPinnedTurretRangeId(null);
+    setPlanetBattleReportName(null);
+    setSpaceBuildFleetId(null);
+    setSpaceBuildError(null);
+    setShowHeaderMenu(false);
+    setShowQueuedModal(false);
+    setShowBoxSelectMenu(false);
+    setPendingFleet(null);
+    setEditingOrderIndex(null);
+    setOutOfRangeMessage(false);
+  }, [activeGameId, cancelDrag, exitBoxSelect, setPendingFleet, setScrollModeEnabled]);
 
   const clearBoxSelection = useCallback(() => {
     setBoxSelectPhase('idle');
@@ -4047,7 +5533,7 @@ export default function GameScreen() {
             const hasQueuedOrder = queuedOrders.some(
               (o) => !isBuildOrder(o) && o.fromPlanetId === planet.id,
             );
-            if (planet.shipCount <= 0 && !hasQueuedOrder) {
+            if (planet.shipCount <= 0 && (planet.builderCount ?? 0) <= 0 && !hasQueuedOrder) {
               continue;
             }
           }
@@ -4119,7 +5605,11 @@ export default function GameScreen() {
       }
 
       const destPlanet = gameState.map.planets.find((p) => p.id === destinationPlanetId);
-      if (destPlanet === undefined) {
+      const destStructure = (gameState.spaceStructures ?? []).find(
+        (site) => site.id === destinationPlanetId,
+      );
+      const destPosition = destPlanet?.position ?? destStructure?.position;
+      if (destPosition === undefined) {
         clearBoxSelection();
         return;
       }
@@ -4139,7 +5629,7 @@ export default function GameScreen() {
         if (planet === undefined) {
           continue;
         }
-        if (!isInRange(planet.position, destPlanet.position, range)) {
+        if (!isInRange(planet.position, destPosition, range)) {
           someOutOfRange = true;
           continue;
         }
@@ -4153,7 +5643,11 @@ export default function GameScreen() {
         });
       }
 
-      if (boxSelectAction === 'schedule' && planetsInRange.length > 0) {
+      if (
+        boxSelectAction === 'schedule' &&
+        planetsInRange.length > 0 &&
+        destPlanet !== undefined
+      ) {
         scheduleSendAll(planetsInRange, destinationPlanetId);
       }
 
@@ -4166,10 +5660,15 @@ export default function GameScreen() {
       // Queue all available troops from each in-range planet to the destination
       for (const planetId of planetsInRange) {
         const planet = gameState.map.planets.find((p) => p.id === planetId);
-        if (planet === undefined || planet.shipCount <= 0) {
+        if (planet === undefined || (planet.shipCount <= 0 && (planet.builderCount ?? 0) <= 0)) {
           continue;
         }
-        queueOrder({ fromPlanetId: planetId, toPlanetId: destinationPlanetId, shipCount: planet.shipCount });
+        queueOrder({
+          fromPlanetId: planetId,
+          toPlanetId: destinationPlanetId,
+          shipCount: planet.shipCount,
+          ...((planet.builderCount ?? 0) > 0 ? { builderCount: planet.builderCount } : {}),
+        });
       }
 
       if (someOutOfRange) {
@@ -4231,14 +5730,21 @@ export default function GameScreen() {
       }
       let draft = pathDraftRef.current;
       // Path-choice open: a drag on the map counts as Cancel. If the drag
-      // starts on owned troops/planet, abandon the draft so this same gesture
-      // can begin a new send/redirect immediately.
+      // starts on owned troops/planet/structure, abandon the draft so this
+      // same gesture can begin a new send/redirect immediately.
       if (draft !== null && draft.pending !== null && draft.extending !== true) {
         const peek = screenToMapCoords(localX, localY, s, tx, ty);
+        const peekStructures = gameState.spaceStructures ?? [];
         const peekPlanet = findPlanetAtMapCoords(
           peek.x,
           peek.y,
           gameState.map.planets,
+          s,
+        );
+        const peekStructure = findStructureAtMapCoords(
+          peek.x,
+          peek.y,
+          peekStructures,
           s,
         );
         const peekFleet = findFleetAtMapCoords(
@@ -4251,7 +5757,10 @@ export default function GameScreen() {
         const startsOnOwnSource =
           (peekFleet !== undefined &&
             peekFleet.ownerId === localHumanPlayerId &&
-            flexibleMovementEnabled(gameState.flexibleMovement)) ||
+            flexibleMovementEnabled(gameState.flexibleMovement, gameState.gameType)) ||
+          (peekStructure !== undefined &&
+            peekStructure.ownerId === localHumanPlayerId &&
+            peekStructure.awaitingCaptureChoice !== true) ||
           (peekPlanet !== undefined && peekPlanet.owner === localHumanPlayerId);
         if (startsOnOwnSource) {
           pathDraftRef.current = null;
@@ -4264,7 +5773,12 @@ export default function GameScreen() {
         }
       }
       if (draft?.extending === true && humanPlayer !== undefined) {
-        const from = pathSourcePosition(draft.source, gameState.map.planets, gameState.fleets);
+        const from = pathSourcePosition(
+          draft.source,
+          gameState.map.planets,
+          gameState.fleets,
+          gameState.spaceStructures ?? [],
+        );
         if (from !== null) {
           const anchor =
             draft.committed.length > 0 ? draft.committed[draft.committed.length - 1] : from;
@@ -4282,12 +5796,14 @@ export default function GameScreen() {
         }
       }
       const mapPoint = screenToMapCoords(localX, localY, s, tx, ty);
+      const structures = gameState.spaceStructures ?? [];
       const planet = findPlanetAtMapCoords(
         mapPoint.x,
         mapPoint.y,
         gameState.map.planets,
         s,
       );
+      const structure = findStructureAtMapCoords(mapPoint.x, mapPoint.y, structures, s);
       const fleet = findFleetAtMapCoords(
         mapPoint.x,
         mapPoint.y,
@@ -4300,7 +5816,7 @@ export default function GameScreen() {
         fleet.ownerId === localHumanPlayerId &&
         gameState.status === 'active' &&
         gameState.currentPlayerId === localHumanPlayerId &&
-        flexibleMovementEnabled(gameState.flexibleMovement)
+        flexibleMovementEnabled(gameState.flexibleMovement, gameState.gameType)
           ? fleet
           : undefined;
       if (ownFleet !== undefined) {
@@ -4317,9 +5833,17 @@ export default function GameScreen() {
                 mapPoint.y - planetCenterPx(planet).y,
               )
             : Infinity;
-        if (fleetPosition !== null && fleetDist <= planetDist) {
+        const structureDist =
+          structure !== undefined && structure.ownerId === localHumanPlayerId
+            ? Math.hypot(
+                mapPoint.x - clickToPixel(structure.position).x,
+                mapPoint.y - clickToPixel(structure.position).y,
+              )
+            : Infinity;
+        if (fleetPosition !== null && fleetDist <= planetDist && fleetDist <= structureDist) {
           const remaining = fleetRemainingAfterSplits(ownFleet, queuedOrders);
           if (fleetCargoTotal(remaining) < 1) {
+            // Everything already peeled off — no remainder left to redirect.
             fleetDragOriginPlanetRef.current = null;
             return;
           }
@@ -4346,7 +5870,42 @@ export default function GameScreen() {
           return;
         }
       }
-      if (planet === undefined || planet.owner !== localHumanPlayerId) {
+      const ownStructure =
+        structure !== undefined &&
+        structure.ownerId === localHumanPlayerId &&
+        structure.awaitingCaptureChoice !== true
+          ? structure
+          : undefined;
+      const ownPlanet =
+        planet !== undefined && planet.owner === localHumanPlayerId ? planet : undefined;
+      if (ownStructure !== undefined) {
+        const structureDist = Math.hypot(
+          mapPoint.x - clickToPixel(ownStructure.position).x,
+          mapPoint.y - clickToPixel(ownStructure.position).y,
+        );
+        const planetDist =
+          ownPlanet !== undefined
+            ? Math.hypot(
+                mapPoint.x - planetCenterPx(ownPlanet).x,
+                mapPoint.y - planetCenterPx(ownPlanet).y,
+              )
+            : Infinity;
+        if (structureDist <= planetDist) {
+          if (draft !== null) {
+            setPathDraft(null);
+          }
+          measureMapArea();
+          fleetDragOriginPlanetRef.current = fleetDragOriginFromStructure(ownStructure);
+          setDragOriginPlanetId(ownStructure.id);
+          setDragFingerLocal(null);
+          runOnUI(() => {
+            'worklet';
+            isFleetDragging.value = true;
+          })();
+          return;
+        }
+      }
+      if (ownPlanet === undefined) {
         fleetDragOriginPlanetRef.current = null;
         return;
       }
@@ -4354,8 +5913,8 @@ export default function GameScreen() {
         setPathDraft(null);
       }
       measureMapArea();
-      fleetDragOriginPlanetRef.current = planet;
-      setDragOriginPlanetId(planet.id);
+      fleetDragOriginPlanetRef.current = fleetDragOriginFromPlanet(ownPlanet);
+      setDragOriginPlanetId(ownPlanet.id);
       setDragFingerLocal(null);
       runOnUI(() => {
         'worklet';
@@ -4391,25 +5950,33 @@ export default function GameScreen() {
         fleetDragActivatedRef.current = true;
         handleDragStart(startX, startY, s, tx, ty);
       }
-      const originPlanet = fleetDragOriginPlanetRef.current;
+      const origin = fleetDragOriginPlanetRef.current;
       const mapPoint = screenToMapCoords(localX, localY, s, tx, ty);
       const movementOn =
-        gameState !== null && flexibleMovementEnabled(gameState.flexibleMovement);
+        gameState !== null && flexibleMovementEnabled(gameState.flexibleMovement, gameState.gameType);
       const extendFrom = pathExtendFromRef.current;
+      const structures = gameState?.spaceStructures ?? [];
       if (
         movementOn &&
         gameState !== null &&
         humanPlayer !== undefined &&
-        (extendFrom !== null || originPlanet !== null)
+        (extendFrom !== null || origin !== null)
       ) {
         const draft = pathDraftRef.current;
-        const anchor = extendFrom ?? originPlanet!.position;
+        const anchor = extendFrom ?? origin!.position;
         const source: PathDraft['source'] =
           extendFrom !== null && draft !== null
             ? draft.source
-            : { kind: 'planet', planetId: originPlanet!.id };
+            : origin !== null && origin.id.startsWith('structure-')
+              ? { kind: 'structure', structureId: origin.id }
+              : { kind: 'planet', planetId: origin!.id };
         const start =
-          pathSourcePosition(source, gameState.map.planets, gameState.fleets) ?? anchor;
+          pathSourcePosition(
+            source,
+            gameState.map.planets,
+            gameState.fleets,
+            structures,
+          ) ?? anchor;
         const committed = extendFrom !== null && draft !== null ? draft.committed : [];
         const fuelLeft = Math.max(
           0,
@@ -4422,54 +5989,64 @@ export default function GameScreen() {
           gameState.map.height,
         );
         const legal = clampPointToDistance(anchor, raw, fuelLeft);
-        const hovered = findPlanetAtMapCoords(
-          clickToPixel(legal).x,
-          clickToPixel(legal).y,
+        const legalPx = clickToPixel(legal);
+        const hovered = findSendTargetAtMapCoords(
+          legalPx.x,
+          legalPx.y,
           gameState.map.planets,
+          structures,
           s,
           dragCatchRadius(s),
         );
         const withinFuel =
           hovered !== undefined &&
-          computeClickDistance(anchor, hovered.position) <= fuelLeft + 1e-6;
+          computeClickDistance(anchor, sendTargetPosition(hovered)) <= fuelLeft + 1e-6;
         const caught =
-          withinFuel && hovered.id !== originPlanet?.id ? hovered : undefined;
-        dragHoverPlanetIdRef.current = caught?.id ?? null;
-        setDragHoverPlanetId(caught?.id ?? null);
-        const finger = clickToPixel(caught !== undefined ? caught.position : legal);
+          withinFuel && hovered !== undefined && sendTargetId(hovered) !== origin?.id
+            ? hovered
+            : undefined;
+        dragHoverPlanetIdRef.current = caught !== undefined ? sendTargetId(caught) : null;
+        setDragHoverPlanetId(caught !== undefined ? sendTargetId(caught) : null);
+        const finger = clickToPixel(
+          caught !== undefined ? sendTargetPosition(caught) : legal,
+        );
         setDragFingerLocal({ x: finger.x * s + tx, y: finger.y * s + ty });
         setDragDistanceLabel(
-          `${computeClickDistance(anchor, caught !== undefined ? caught.position : legal).toFixed(1)} clicks`,
+          `${computeClickDistance(
+            anchor,
+            caught !== undefined ? sendTargetPosition(caught) : legal,
+          ).toFixed(1)} clicks`,
         );
         return;
       }
       const hovered =
-        originPlanet !== null && gameState !== null
-          ? findPlanetAtMapCoords(
+        origin !== null && gameState !== null
+          ? findSendTargetAtMapCoords(
               mapPoint.x,
               mapPoint.y,
               gameState.map.planets,
+              structures,
               s,
               dragCatchRadius(s),
             )
           : undefined;
       const caught =
-        hovered !== undefined && originPlanet !== null && hovered.id !== originPlanet.id
+        hovered !== undefined && origin !== null && sendTargetId(hovered) !== origin.id
           ? hovered
           : undefined;
-      dragHoverPlanetIdRef.current = caught?.id ?? null;
-      setDragHoverPlanetId(caught?.id ?? null);
-      if (caught !== undefined && originPlanet !== null) {
-        const center = planetCenterPx(caught);
+      dragHoverPlanetIdRef.current = caught !== undefined ? sendTargetId(caught) : null;
+      setDragHoverPlanetId(caught !== undefined ? sendTargetId(caught) : null);
+      if (caught !== undefined && origin !== null) {
+        const center = clickToPixel(sendTargetPosition(caught));
         setDragFingerLocal({ x: center.x * s + tx, y: center.y * s + ty });
-        const clicks = computeClickDistance(originPlanet.position, caught.position);
+        const clicks = computeClickDistance(origin.position, sendTargetPosition(caught));
         setDragDistanceLabel(`${clicks.toFixed(1)} clicks`);
       } else {
         // Gesture-local coordinates match the map area. Window coordinates do not,
         // so the line and the drop used to miss the planet the finger was on.
         setDragFingerLocal({ x: localX, y: localY });
-        if (originPlanet !== null) {
-          setDragDistanceLabel(formatDragDistanceLabel(originPlanet, mapPoint.x, mapPoint.y));
+        if (origin !== null) {
+          setDragDistanceLabel(formatDragDistanceLabel(origin, mapPoint.x, mapPoint.y));
         }
       }
     },
@@ -4567,17 +6144,23 @@ export default function GameScreen() {
       // The origin is stored on a ref because a short drag can release before
       // React has committed dragOriginPlanetId. Reading that state here dropped
       // the send on nearby planets.
-      const originPlanet = fleetDragOriginPlanetRef.current;
+      const origin = fleetDragOriginPlanetRef.current;
       const extendFrom = pathExtendFromRef.current;
       const draft = pathDraftRef.current;
       if (gameState === null || humanPlayer === undefined) {
         cancelDrag();
         return;
       }
+      const structures = gameState.spaceStructures ?? [];
       if (extendFrom !== null && draft !== null) {
         const mapPoint = screenToMapCoords(localX, localY, s, tx, ty);
         const start =
-          pathSourcePosition(draft.source, gameState.map.planets, gameState.fleets) ?? extendFrom;
+          pathSourcePosition(
+            draft.source,
+            gameState.map.planets,
+            gameState.fleets,
+            structures,
+          ) ?? extendFrom;
         const fuelLeft = Math.max(
           0,
           pathFuelBudget(draft.source, gameState.fleets, humanPlayer.techLevel) -
@@ -4600,36 +6183,49 @@ export default function GameScreen() {
           return;
         }
         const hoveredId = dragHoverPlanetIdRef.current;
-        const hoveredPlanet =
+        const resolvedHover =
           hoveredId !== null
-            ? gameState.map.planets.find((planet) => planet.id === hoveredId)
+            ? (() => {
+                const planet = gameState.map.planets.find((item) => item.id === hoveredId);
+                if (planet !== undefined) {
+                  return { kind: 'planet' as const, target: planet };
+                }
+                const site = structures.find((item) => item.id === hoveredId);
+                return site !== undefined
+                  ? { kind: 'structure' as const, target: site }
+                  : undefined;
+              })()
             : undefined;
         cancelDrag();
-        const planetOk =
-          hoveredPlanet !== undefined &&
-          computeClickDistance(extendFrom, hoveredPlanet.position) <= fuelLeft + 1e-6;
-        const vertex: RouteVertex = planetOk
-          ? {
-              x: hoveredPlanet.position.x,
-              y: hoveredPlanet.position.y,
-              planetId: hoveredPlanet.id,
-            }
+        const hoverOk =
+          resolvedHover !== undefined &&
+          computeClickDistance(extendFrom, sendTargetPosition(resolvedHover)) <=
+            fuelLeft + 1e-6;
+        const vertex: RouteVertex = hoverOk
+          ? sendTargetVertex(resolvedHover!)
           : legal;
-        if (vertex.planetId !== undefined) {
+        const destId = pathDestinationId(vertex);
+        if (destId.length > 0) {
           const stops = [...draft.committed, vertex];
           if (draft.source.kind === 'fleet') {
             if (draft.split === true) {
               const fleetId = draft.source.fleetId;
-              const fleet = gameState.fleets.find((candidate) => candidate.id === fleetId);
+              const fleet = gameState.fleets.find(
+                (candidate) => candidate.id === fleetId,
+              );
               if (fleet === undefined) {
                 setPathDraft(null);
                 return;
               }
               const remaining = fleetRemainingAfterSplits(fleet, queuedOrders);
+              const defaultShips = Math.min(1, remaining.shipCount);
+              const defaultBuilders =
+                defaultShips < 1 ? Math.min(1, remaining.builderCount ?? 0) : 0;
               setPendingFleet({
                 fromPlanetId: '',
-                toPlanetId: vertex.planetId,
-                shipCount: Math.min(1, remaining.shipCount),
+                toPlanetId: destId,
+                shipCount: defaultShips,
+                ...(defaultBuilders > 0 ? { builderCount: defaultBuilders } : {}),
                 stops,
                 splitFleetId: fleetId,
               });
@@ -4638,22 +6234,35 @@ export default function GameScreen() {
             }
             queueFleetCourseChange({
               fromPlanetId: '',
-              toPlanetId: vertex.planetId,
+              toPlanetId: destId,
               shipCount: 0,
               stops,
               redirectFleetId: draft.source.fleetId,
             });
             setPathDraft(null);
           } else {
-            const fromPlanetId = draft.source.planetId;
-            const origin = gameState.map.planets.find((planet) => planet.id === fromPlanetId);
+            const fromPlanetId =
+              draft.source.kind === 'structure'
+                ? draft.source.structureId
+                : draft.source.planetId;
+            const originPlanet = gameState.map.planets.find(
+              (planet) => planet.id === fromPlanetId,
+            );
+            const originStructure = structures.find((site) => site.id === fromPlanetId);
+            const originShips =
+              originPlanet?.shipCount ?? originStructure?.shipCount ?? 0;
             const shipsAlreadyQueuedFromOrigin = queuedOrders
-              .filter((order) => !isBuildOrder(order) && isLaunchOrder(order) && order.fromPlanetId === fromPlanetId)
+              .filter(
+                (order) =>
+                  !isBuildOrder(order) &&
+                  isLaunchOrder(order) &&
+                  order.fromPlanetId === fromPlanetId,
+              )
               .reduce((sum, order) => sum + order.shipCount, 0);
-            const maxShips = Math.max(0, (origin?.shipCount ?? 0) - shipsAlreadyQueuedFromOrigin);
+            const maxShips = Math.max(0, originShips - shipsAlreadyQueuedFromOrigin);
             setPendingFleet({
               fromPlanetId,
-              toPlanetId: vertex.planetId,
+              toPlanetId: destId,
               shipCount: Math.min(1, maxShips),
               stops,
             });
@@ -4681,33 +6290,46 @@ export default function GameScreen() {
         setPathDraft({ ...draft, pending: vertex, extending: false });
         return;
       }
-      if (originPlanet === null) {
+      if (origin === null) {
         cancelDrag();
         return;
       }
 
       const mapPoint = screenToMapCoords(localX, localY, s, tx, ty);
       const hoveredId = dragHoverPlanetIdRef.current;
-      const hoveredPlanet =
+      const hoveredTarget =
         hoveredId !== null
-          ? gameState.map.planets.find((planet) => planet.id === hoveredId)
+          ? (() => {
+              const planet = gameState.map.planets.find((item) => item.id === hoveredId);
+              if (planet !== undefined) {
+                return { kind: 'planet' as const, target: planet };
+              }
+              const site = structures.find((item) => item.id === hoveredId);
+              return site !== undefined
+                ? { kind: 'structure' as const, target: site }
+                : undefined;
+            })()
           : undefined;
-      const destPlanet =
-        hoveredPlanet ??
-        findPlanetAtMapCoords(
+      const destTarget =
+        hoveredTarget ??
+        findSendTargetAtMapCoords(
           mapPoint.x,
           mapPoint.y,
           gameState.map.planets,
+          structures,
           s,
           dragCatchRadius(s),
         );
 
-      const fromPlanetId = originPlanet.id;
+      const fromPlanetId = origin.id;
+      const pathSource: PathDraft['source'] = fromPlanetId.startsWith('structure-')
+        ? { kind: 'structure', structureId: fromPlanetId }
+        : { kind: 'planet', planetId: fromPlanetId };
       cancelDrag();
 
       if (
-        flexibleMovementEnabled(gameState.flexibleMovement) &&
-        destPlanet === undefined
+        flexibleMovementEnabled(gameState.flexibleMovement, gameState.gameType) &&
+        destTarget === undefined
       ) {
         const raw = clampClickToMap(
           pixelToClick(mapPoint.x, mapPoint.y),
@@ -4715,10 +6337,10 @@ export default function GameScreen() {
           gameState.map.height,
         );
         const fuelLeft = effectiveRange(humanPlayer.techLevel);
-        const legal = clampPointToDistance(originPlanet.position, raw, fuelLeft);
-        if (computeClickDistance(originPlanet.position, legal) >= PATH_POINT_MIN_CLICKS) {
+        const legal = clampPointToDistance(origin.position, raw, fuelLeft);
+        if (computeClickDistance(origin.position, legal) >= PATH_POINT_MIN_CLICKS) {
           setPathDraft({
-            source: { kind: 'planet', planetId: fromPlanetId },
+            source: pathSource,
             committed: [],
             pending: legal,
             extending: false,
@@ -4727,7 +6349,7 @@ export default function GameScreen() {
         }
       }
 
-      if (destPlanet === undefined || destPlanet.id === fromPlanetId) {
+      if (destTarget === undefined || sendTargetId(destTarget) === fromPlanetId) {
         const ordersFromPlanet = queuedOrders
           .map((o, i) => ({ order: o, index: i }))
           .filter(({ order }) => !isBuildOrder(order) && order.fromPlanetId === fromPlanetId);
@@ -4738,20 +6360,39 @@ export default function GameScreen() {
             fromPlanetId: existingOrder.fromPlanetId,
             toPlanetId: existingOrder.toPlanetId,
             shipCount: existingOrder.shipCount,
+            ...((existingOrder.builderCount ?? 0) > 0
+              ? { builderCount: existingOrder.builderCount }
+              : {}),
           });
         } else if (ordersFromPlanet.length > 1) {
           setShowQueuedModal(true);
+        } else if (!fromPlanetId.startsWith('structure-')) {
+          // Short drag that never left the origin often wins over Tap on web.
+          // Treat a release still on/near the origin as a planet select.
+          const stillOnOrigin =
+            destTarget !== undefined
+              ? sendTargetId(destTarget) === fromPlanetId
+              : computeClickDistance(
+                  origin.position,
+                  pixelToClick(mapPoint.x, mapPoint.y),
+                ) < 1;
+          if (stillOnOrigin) {
+            useGameStore.getState().selectPlanet(fromPlanetId);
+            setPlanetBattleReportName(null);
+          }
         }
         return;
       }
 
+      const destId = sendTargetId(destTarget);
+      const destPosition = sendTargetPosition(destTarget);
       const range = effectiveRange(humanPlayer.techLevel);
-      if (!isInRange(originPlanet.position, destPlanet.position, range)) {
-        if (flexibleMovementEnabled(gameState.flexibleMovement)) {
-          const legal = clampPointToDistance(originPlanet.position, destPlanet.position, range);
-          if (computeClickDistance(originPlanet.position, legal) >= PATH_POINT_MIN_CLICKS) {
+      if (!isInRange(origin.position, destPosition, range)) {
+        if (flexibleMovementEnabled(gameState.flexibleMovement, gameState.gameType)) {
+          const legal = clampPointToDistance(origin.position, destPosition, range);
+          if (computeClickDistance(origin.position, legal) >= PATH_POINT_MIN_CLICKS) {
             setPathDraft({
-              source: { kind: 'planet', planetId: fromPlanetId },
+              source: pathSource,
               committed: [],
               pending: legal,
               extending: false,
@@ -4767,24 +6408,27 @@ export default function GameScreen() {
         (o) =>
           !isBuildOrder(o) &&
           o.fromPlanetId === fromPlanetId &&
-          o.toPlanetId === destPlanet.id,
+          o.toPlanetId === destId,
       );
       if (existingOrderIdx !== -1) {
         const existingOrder = queuedOrders[existingOrderIdx];
         setEditingOrderIndex(existingOrderIdx);
         setPendingFleet({
           fromPlanetId,
-          toPlanetId: destPlanet.id,
+          toPlanetId: destId,
           shipCount: existingOrder.shipCount,
+          ...((existingOrder.builderCount ?? 0) > 0
+            ? { builderCount: existingOrder.builderCount }
+            : {}),
         });
       } else {
         const shipsAlreadyQueuedFromOrigin = queuedOrders
           .filter((o) => !isBuildOrder(o) && o.fromPlanetId === fromPlanetId)
           .reduce((sum, o) => sum + o.shipCount, 0);
-        const maxShips = Math.max(0, originPlanet.shipCount - shipsAlreadyQueuedFromOrigin);
+        const maxShips = Math.max(0, origin.shipCount - shipsAlreadyQueuedFromOrigin);
         const scheduled = (gameState.scheduledMovements ?? []).find(
           (movement) =>
-            movement.fromPlanetId === fromPlanetId && movement.toPlanetId === destPlanet.id,
+            movement.fromPlanetId === fromPlanetId && movement.toPlanetId === destId,
         );
         const shipCount =
           scheduled !== undefined
@@ -4792,7 +6436,7 @@ export default function GameScreen() {
             : Math.min(1, maxShips);
         setPendingFleet({
           fromPlanetId,
-          toPlanetId: destPlanet.id,
+          toPlanetId: destId,
           shipCount,
         });
       }
@@ -4805,6 +6449,7 @@ export default function GameScreen() {
       queueOrder,
       setEditingOrderIndex,
       setPendingFleet,
+      setPlanetBattleReportName,
     ],
   );
 
@@ -4837,13 +6482,19 @@ export default function GameScreen() {
           return;
         }
         const mapPoint = screenToMapCoords(localX, localY, s, tx, ty);
-        const planet = findPlanetAtMapCoords(mapPoint.x, mapPoint.y, record.state.map.planets, s);
-        if (planet === undefined) {
+        const target = findSendTargetAtMapCoords(
+          mapPoint.x,
+          mapPoint.y,
+          record.state.map.planets,
+          record.state.spaceStructures ?? [],
+          s,
+        );
+        if (target === undefined) {
           // Tap on empty space — deselect and exit box select
           exitBoxSelect();
           return;
         }
-        handleBoxSelectSend(planet.id);
+        handleBoxSelectSend(sendTargetId(target));
         return;
       }
 
@@ -4874,11 +6525,62 @@ export default function GameScreen() {
         battleLossRevealIds,
       );
       const fleetOwnerId = record.localPlayerId ?? freshHumanId;
-      const liveQueued = store.queuedOrders;
+      const structures = record.state.spaceStructures ?? [];
+      // Fold any fighters still parked as a separate fleet into the site first.
+      absorbHoldingFleetsAtStructures();
+      const latestStructures =
+        useGameStore.getState().getActiveRecord()?.state.spaceStructures ?? structures;
+      const visibleStructureIds = new Set(
+        (visibleState.spaceStructures ?? []).map((site) => site.id),
+      );
+      const structure = findStructureAtMapCoords(
+        mapPoint.x,
+        mapPoint.y,
+        latestStructures.filter(
+          (site) =>
+            site.ownerId === viewingPlayerId || visibleStructureIds.has(site.id),
+        ),
+        s,
+      );
+      if (structure !== undefined) {
+        setFleetTooltip(null);
+        store.selectPlanet(null);
+        setPlanetBattleReportName(null);
+        setPinnedTurretRangeId(null);
+        setStructureTooltip({ site: structure, absX, absY });
+        return;
+      }
+      const viewerRemnants = (record.state.structureBattleRemnants ?? []).filter(
+        (remnant) =>
+          remnant.previousOwnerId === viewingPlayerId ||
+          (remnant.victorId === viewingPlayerId && remnant.outcome === 'destroyed'),
+      );
+      const remnant = findStructureRemnantAtMapCoords(
+        mapPoint.x,
+        mapPoint.y,
+        viewerRemnants,
+        s,
+      );
+      if (remnant !== undefined) {
+        setFleetTooltip(null);
+        store.selectPlanet(null);
+        setPlanetBattleReportName(null);
+        setPinnedTurretRangeId(null);
+        setStructureTooltip({
+          site: remnantAsStructureSite(remnant),
+          remnant,
+          absX,
+          absY,
+        });
+        return;
+      }
       const fleet = findFleetAtMapCoords(
         mapPoint.x,
         mapPoint.y,
-        visibleState.fleets,
+        visibleState.fleets.filter(
+          (candidate) =>
+            !latestStructures.some((site) => isFleetParkedOnStructure(candidate, site)),
+        ),
         record.state.map.planets,
         s,
       );
@@ -4887,8 +6589,33 @@ export default function GameScreen() {
         fleetOwnerId !== undefined &&
         fleet.ownerId === fleetOwnerId
       ) {
+        const liveQueued = useGameStore.getState().queuedOrders;
+        // Stationary builders: tap opens the build-options modal directly.
+        // Include queued Leave-here so stopping mid-flight counts as holding this turn.
+        const holdQueued = liveQueued.some((order) => order.holdFleetId === fleet.id);
         const remaining = fleetRemainingAfterSplits(fleet, liveQueued);
+        const canBuildHere =
+          !isReadOnly &&
+          !showingAiObserver &&
+          isTotalAnnihilation(record.state.gameType) &&
+          record.state.status === 'active' &&
+          record.state.currentPlayerId === fleetOwnerId &&
+          (fleet.holding === true || holdQueued) &&
+          (remaining.builderCount ?? 0) > 0;
+        if (canBuildHere) {
+          if (fleet.holding !== true) {
+            holdFleet(fleet.id);
+          }
+          setSpaceBuildError(null);
+          setSpaceBuildFleetId(fleet.id);
+          setFleetTooltip(null);
+          setStructureTooltip(null);
+          setPinnedTurretRangeId(null);
+          return;
+        }
         setFleetTooltip({ fleet: remaining, absX, absY });
+        setStructureTooltip(null);
+        setPinnedTurretRangeId(null);
         return;
       }
       const planet = findPlanetAtMapCoords(
@@ -4899,10 +6626,14 @@ export default function GameScreen() {
       );
       if (planet === undefined) {
         setFleetTooltip(null);
+        setStructureTooltip(null);
+        setPinnedTurretRangeId(null);
         return;
       }
 
       setFleetTooltip(null);
+      setStructureTooltip(null);
+      setPinnedTurretRangeId(null);
 
       const combat =
         humanCombatByPlanetKey.get(planet.id) ?? humanCombatByPlanetKey.get(planet.name);
@@ -4926,10 +6657,17 @@ export default function GameScreen() {
       }
 
       if (planet.owner !== viewingPlayerId) {
-        if (
-          classifyPlanetSight(record.state, viewingPlayerId, planet, battleLossRevealIds) ===
-          'scouted'
-        ) {
+        const sight = classifyPlanetSight(
+          record.state,
+          viewingPlayerId,
+          planet,
+          battleLossRevealIds,
+        );
+        // Classic: class/name are public — allow a read-only inspect modal so
+        // taps on the enemy half of the split-map sandbox still do something.
+        // Fog: only scouted worlds (hidden stay untappable), including same-turn
+        // battle-loss reveals outside normal fog range.
+        if (sight === 'scouted' || sight === 'classic') {
           store.selectPlanet(planet.id);
           setPlanetBattleReportName(null);
         }
@@ -4941,6 +6679,10 @@ export default function GameScreen() {
     [
       humanCombatByPlanetKey,
       isViewingFinishedGame,
+      isReadOnly,
+      showingAiObserver,
+      holdFleet,
+      absorbHoldingFleetsAtStructures,
       setPlanetBattleReportName,
       setFleetTooltip,
       boxSelectPhase,
@@ -4968,7 +6710,8 @@ export default function GameScreen() {
 
   const fleetDrag = Gesture.Pan()
     .enabled(!scrollMode)
-    .minDistance(5)
+    // Match map-pan threshold so tiny click jitter does not steal planet taps.
+    .minDistance(8)
     .onStart((event) => {
       if (isScrollModeSV.value) {
         return;
@@ -5104,11 +6847,15 @@ export default function GameScreen() {
         )
       : pendingFleet.shipCount;
     const shipCount = Math.min(modalMaxShips, Math.max(0, rawShipCount));
+    const builderCount = Math.min(
+      modalMaxBuilders,
+      Math.max(0, pendingFleet.builderCount ?? 0),
+    );
 
     setIsEditingFleetShipCount(false);
     setFleetShipCountDraft('');
 
-    if (shipCount === 0) {
+    if (shipCount === 0 && builderCount === 0) {
       if (editingOrderIndex !== null) {
         cancelQueuedOrder(editingOrderIndex);
       }
@@ -5120,12 +6867,23 @@ export default function GameScreen() {
     }
 
     if (editingOrderIndex !== null) {
-      updateQueuedOrder(editingOrderIndex, shipCount);
+      updateQueuedOrder(editingOrderIndex, shipCount, builderCount);
       setPendingFleet(null);
       setEditingOrderIndex(null);
     } else {
-      setPendingFleet({ ...pendingFleet, shipCount });
-      confirmPendingFleet();
+      const nextFleet: PendingFleet = { ...pendingFleet, shipCount };
+      if (builderCount > 0) {
+        nextFleet.builderCount = builderCount;
+      } else {
+        delete nextFleet.builderCount;
+      }
+      if (nextFleet.splitFleetId !== undefined) {
+        queueFleetCourseChange(nextFleet);
+        setPendingFleet(null);
+      } else {
+        setPendingFleet(nextFleet);
+        confirmPendingFleet();
+      }
     }
     selectPlanet(null);
   };
@@ -5387,6 +7145,10 @@ export default function GameScreen() {
     dragOriginPlanetId !== null
       ? map.planets.find((p) => p.id === dragOriginPlanetId)
       : undefined;
+  const dragOriginStructure =
+    dragOriginPlanetId !== null
+      ? (gameState.spaceStructures ?? []).find((site) => site.id === dragOriginPlanetId)
+      : undefined;
 
   const measureDragOriginPlanet =
     measureDragOriginPlanetId !== null
@@ -5394,6 +7156,8 @@ export default function GameScreen() {
       : undefined;
 
   const dragLineOriginPlanet = dragOriginPlanet ?? measureDragOriginPlanet;
+  const dragLineOriginPosition =
+    dragLineOriginPlanet?.position ?? dragOriginStructure?.position ?? null;
 
   const dragLineStart =
     pathLineFrom !== null
@@ -5404,9 +7168,9 @@ export default function GameScreen() {
           const ty = translateY.value;
           return { x: center.x * s + tx, y: center.y * s + ty };
         })()
-      : dragLineOriginPlanet !== undefined
+      : dragLineOriginPosition !== null
         ? (() => {
-            const center = planetCenterPx(dragLineOriginPlanet);
+            const center = clickToPixel(dragLineOriginPosition);
             const s = scale.value;
             const tx = translateX.value;
             const ty = translateY.value;
@@ -5418,7 +7182,12 @@ export default function GameScreen() {
     if (pathDraft === null) {
       return undefined;
     }
-    const start = pathSourcePosition(pathDraft.source, gameState.map.planets, gameState.fleets);
+    const start = pathSourcePosition(
+      pathDraft.source,
+      gameState.map.planets,
+      gameState.fleets,
+      gameState.spaceStructures ?? [],
+    );
     if (start === null) {
       return undefined;
     }
@@ -5435,14 +7204,19 @@ export default function GameScreen() {
     gameState !== null &&
     humanPlayer !== undefined &&
     pathDraft.pending.planetId === undefined &&
+    pathDraft.pending.structureId === undefined &&
     stopStrandsFleet(
       pathDraft.pending,
       Math.max(
         0,
         pathFuelBudget(pathDraft.source, gameState.fleets, humanPlayer.techLevel) -
           routeLength([
-            pathSourcePosition(pathDraft.source, gameState.map.planets, gameState.fleets) ??
-              pathDraft.pending,
+            pathSourcePosition(
+              pathDraft.source,
+              gameState.map.planets,
+              gameState.fleets,
+              gameState.spaceStructures ?? [],
+            ) ?? pathDraft.pending,
             ...pathDraft.committed,
             pathDraft.pending,
           ]),
@@ -5454,7 +7228,12 @@ export default function GameScreen() {
     if (pathDraft?.pending === null || pathDraft?.pending === undefined || humanPlayer === undefined) {
       return false;
     }
-    const start = pathSourcePosition(pathDraft.source, gameState.map.planets, gameState.fleets);
+    const start = pathSourcePosition(
+      pathDraft.source,
+      gameState.map.planets,
+      gameState.fleets,
+      gameState.spaceStructures ?? [],
+    );
     if (start === null) {
       return false;
     }
@@ -5468,6 +7247,7 @@ export default function GameScreen() {
       return;
     }
     const last = stops[stops.length - 1];
+    const toPlanetId = pathDestinationId(last);
     if (pathDraft.source.kind === 'fleet') {
       if (pathDraft.split === true) {
         const fleetId = pathDraft.source.fleetId;
@@ -5477,10 +7257,14 @@ export default function GameScreen() {
           return;
         }
         const remaining = fleetRemainingAfterSplits(fleet, queuedOrders);
+        const defaultShips = Math.min(1, remaining.shipCount);
+        const defaultBuilders =
+          defaultShips < 1 ? Math.min(1, remaining.builderCount ?? 0) : 0;
         setPendingFleet({
           fromPlanetId: '',
-          toPlanetId: last.planetId ?? '',
-          shipCount: Math.min(1, remaining.shipCount),
+          toPlanetId,
+          shipCount: defaultShips,
+          ...(defaultBuilders > 0 ? { builderCount: defaultBuilders } : {}),
           stops,
           splitFleetId: fleetId,
         });
@@ -5489,7 +7273,7 @@ export default function GameScreen() {
       }
       queueFleetCourseChange({
         fromPlanetId: '',
-        toPlanetId: last.planetId ?? '',
+        toPlanetId,
         shipCount: 0,
         stops,
         redirectFleetId: pathDraft.source.fleetId,
@@ -5497,17 +7281,24 @@ export default function GameScreen() {
       setPathDraft(null);
       return;
     }
-    const fromPlanetId = pathDraft.source.planetId;
-    const origin = gameState.map.planets.find((planet) => planet.id === fromPlanetId);
+    const fromPlanetId =
+      pathDraft.source.kind === 'structure'
+        ? pathDraft.source.structureId
+        : pathDraft.source.planetId;
+    const originPlanet = gameState.map.planets.find((planet) => planet.id === fromPlanetId);
+    const originStructure = (gameState.spaceStructures ?? []).find(
+      (site) => site.id === fromPlanetId,
+    );
+    const originShips = originPlanet?.shipCount ?? originStructure?.shipCount ?? 0;
     const shipsAlreadyQueuedFromOrigin = queuedOrders
       .filter(
         (order) => !isBuildOrder(order) && isLaunchOrder(order) && order.fromPlanetId === fromPlanetId,
       )
       .reduce((sum, order) => sum + order.shipCount, 0);
-    const maxShips = Math.max(0, (origin?.shipCount ?? 0) - shipsAlreadyQueuedFromOrigin);
+    const maxShips = Math.max(0, originShips - shipsAlreadyQueuedFromOrigin);
     setPendingFleet({
       fromPlanetId,
-      toPlanetId: last.planetId ?? '',
+      toPlanetId,
       shipCount: Math.min(1, maxShips),
       stops,
     });
@@ -5834,6 +7625,11 @@ export default function GameScreen() {
                     0,
                     planet.shipCount - (queuedShipsPerPlanet[planet.id] ?? 0),
                   )}
+                  builderCount={Math.max(
+                    0,
+                    (planet.builderCount ?? 0) - (queuedBuildersPerPlanet[planet.id] ?? 0),
+                  )}
+                  splitGarrison={totalAnnihilation}
                   hadBattleThisTurn={
                     battlePlanetKeys.has(planet.id) || battlePlanetKeys.has(planet.name)
                   }
@@ -5842,9 +7638,132 @@ export default function GameScreen() {
                   )}
                 />
               ))}
+              {(() => {
+                const tooltipRangeSite =
+                  structureTooltip !== null &&
+                  structureTooltip.remnant === undefined &&
+                  structureTooltip.site.complete &&
+                  structureTooltip.site.kind === 'turret' &&
+                  structureTooltip.site.ownerId === effectiveViewingPlayerId
+                    ? structureTooltip.site
+                    : null;
+                const pinnedSite =
+                  pinnedTurretRangeId !== null
+                    ? (gameState.spaceStructures ?? []).find(
+                        (candidate) =>
+                          candidate.id === pinnedTurretRangeId &&
+                          candidate.complete &&
+                          candidate.kind === 'turret' &&
+                          candidate.ownerId === effectiveViewingPlayerId,
+                      )
+                    : undefined;
+                const site = tooltipRangeSite ?? pinnedSite;
+                if (site === null || site === undefined) {
+                  return null;
+                }
+                const liveSite =
+                  (gameState.spaceStructures ?? []).find(
+                    (candidate) => candidate.id === site.id,
+                  ) ?? site;
+                const ownerTech =
+                  players.find((player) => player.id === liveSite.ownerId)?.techLevel ?? 0;
+                const rangePx = turretRangeClicks(ownerTech) * CELL_SIZE;
+                const center = clickToPixel(liveSite.position);
+                return (
+                  <Svg
+                    key={`turret-range-${liveSite.id}`}
+                    width={mapPixelWidth}
+                    height={mapPixelHeight}
+                    style={StyleSheet.absoluteFill}
+                    pointerEvents="none"
+                  >
+                    <Circle
+                      cx={center.x}
+                      cy={center.y}
+                      r={rangePx}
+                      fill="rgba(120, 160, 220, 0.12)"
+                      stroke="rgba(160, 190, 240, 0.75)"
+                      strokeWidth={2}
+                      strokeDasharray="6 4"
+                    />
+                  </Svg>
+                );
+              })()}
+              {(gameState.spaceStructures ?? []).map((site) => {
+                const color =
+                  site.ownerId === humanPlayer.id
+                    ? FLEET_MOTION_COLOR
+                    : site.ownerId === 'neutral'
+                      ? NEUTRAL_COLOR
+                      : ENEMY_PLANET_COLOR;
+                const parked = fleets.filter((fleet) => isFleetParkedOnStructure(fleet, site));
+                const fighterCount =
+                  site.shipCount + parked.reduce((sum, fleet) => sum + fleet.shipCount, 0);
+                const builderCount =
+                  site.builderCount +
+                  parked.reduce((sum, fleet) => sum + (fleet.builderCount ?? 0), 0);
+                const remnantHit = (gameState.structureBattleRemnants ?? []).some(
+                  (remnant) => remnant.id === site.id,
+                );
+                return (
+                  <SpaceStructureMarker
+                    key={site.id}
+                    site={site}
+                    color={color}
+                    highlighted={
+                      site.id === dragOriginPlanetId ||
+                      site.id === dragHoverPlanetId ||
+                      site.id === structureTooltip?.site.id
+                    }
+                    fighterCount={fighterCount}
+                    builderCount={builderCount}
+                    hadBattleThisTurn={
+                      remnantHit ||
+                      humanCombatEvents.some((event) => event.planetId === site.id)
+                    }
+                    showCaptureChoiceCue={
+                      site.awaitingCaptureChoice === true &&
+                      site.ownerId === effectiveViewingPlayerId
+                    }
+                  />
+                );
+              })}
+              {(gameState.structureBattleRemnants ?? [])
+                .filter((remnant) => {
+                  const live = (gameState.spaceStructures ?? []).some(
+                    (site) => site.id === remnant.id,
+                  );
+                  if (live) {
+                    return false;
+                  }
+                  if (remnant.previousOwnerId === effectiveViewingPlayerId) {
+                    return true;
+                  }
+                  return (
+                    remnant.victorId === effectiveViewingPlayerId &&
+                    remnant.outcome === 'destroyed'
+                  );
+                })
+                .map((remnant) => {
+                  // Destroyed sites show an X for both the former owner and the
+                  // destroyer so either can reopen the fight from the map ghost.
+                  const variant =
+                    remnant.outcome === 'destroyed'
+                      ? ('destroyed' as const)
+                      : ('lost' as const);
+                  return (
+                    <SpaceStructureRemnantMarker
+                      key={`remnant-${remnant.id}-${variant}`}
+                      remnant={remnant}
+                      variant={variant}
+                      highlighted={structureTooltip?.remnant?.id === remnant.id}
+                    />
+                  );
+                })}
               <FleetLayer
                 fleets={fleets}
                 planets={map.planets}
+                spaceStructures={gameState.spaceStructures ?? []}
                 queuedOrders={queuedOrders}
                 scheduledMovements={scheduledMovements}
                 humanPlayerId={humanPlayer.id}
@@ -5858,6 +7777,8 @@ export default function GameScreen() {
                     ? pathDraft.source.fleetId
                     : undefined
                 }
+                dragOriginId={dragOriginPlanetId}
+                dragHoverId={dragHoverPlanetId}
               />
             </Animated.View>
           </View>
@@ -5933,8 +7854,9 @@ export default function GameScreen() {
               </Text>
             )}
             <View style={styles.stepperRow}>
-              <Text style={styles.sectionHint}>Ships</Text>
+              <Text style={styles.sectionHint}>{totalAnnihilation ? 'Fighters' : 'Ships'}</Text>
               <View style={styles.stepperControls}>
+                {totalAnnihilation && <ShipIcon size={18} />}
                 <Pressable
                   style={styles.stepperBtn}
                   onPress={() => {
@@ -6041,6 +7963,87 @@ export default function GameScreen() {
                 <Text style={styles.stepperMax}>max {modalMaxShips}</Text>
               </View>
             </View>
+            {totalAnnihilation &&
+              (modalMaxBuilders > 0 || (pendingFleet?.builderCount ?? 0) > 0) && (
+              <View style={styles.stepperRow}>
+                <Text style={styles.sectionHint}>Builders</Text>
+                <View style={styles.stepperControls}>
+                  <BuilderIcon size={18} />
+                  <Pressable
+                    style={styles.stepperBtn}
+                    onPress={() => {
+                      if (pendingFleet !== null) {
+                        setPendingFleet({
+                          ...pendingFleet,
+                          builderCount: Math.max(0, (pendingFleet.builderCount ?? 0) - 1),
+                        });
+                      }
+                    }}
+                    disabled={pendingFleet === null || (pendingFleet.builderCount ?? 0) <= 0}
+                  >
+                    <Text style={styles.stepperBtnText}>−</Text>
+                  </Pressable>
+                  <Pressable style={styles.stepperValuePressable} disabled>
+                    <Text style={styles.stepperValue}>{pendingFleet?.builderCount ?? 0}</Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.stepperBtn}
+                    onPress={() => {
+                      if (pendingFleet !== null) {
+                        setPendingFleet({
+                          ...pendingFleet,
+                          builderCount: Math.min(
+                            modalMaxBuilders,
+                            (pendingFleet.builderCount ?? 0) + 1,
+                          ),
+                        });
+                      }
+                    }}
+                    disabled={
+                      pendingFleet === null ||
+                      (pendingFleet.builderCount ?? 0) >= modalMaxBuilders
+                    }
+                  >
+                    <Text style={styles.stepperBtnText}>+</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[
+                      styles.stepperAllBtn,
+                      (pendingFleet === null ||
+                        modalMaxBuilders === 0 ||
+                        (pendingFleet.builderCount ?? 0) >= modalMaxBuilders) &&
+                        styles.stepperAllBtnDisabled,
+                    ]}
+                    onPress={() => {
+                      if (pendingFleet !== null) {
+                        setPendingFleet({
+                          ...pendingFleet,
+                          builderCount: modalMaxBuilders,
+                        });
+                      }
+                    }}
+                    disabled={
+                      pendingFleet === null ||
+                      modalMaxBuilders === 0 ||
+                      (pendingFleet.builderCount ?? 0) >= modalMaxBuilders
+                    }
+                  >
+                    <Text
+                      style={[
+                        styles.stepperAllBtnText,
+                        (pendingFleet === null ||
+                          modalMaxBuilders === 0 ||
+                          (pendingFleet.builderCount ?? 0) >= modalMaxBuilders) &&
+                          styles.stepperAllBtnTextDisabled,
+                      ]}
+                    >
+                      All
+                    </Text>
+                  </Pressable>
+                  <Text style={styles.stepperMax}>max {modalMaxBuilders}</Text>
+                </View>
+              </View>
+            )}
             {existingScheduleForPending !== undefined && !schedulePanelOpen && (
               <View style={styles.scheduleSummaryRow}>
                 <Pressable
@@ -6182,7 +8185,9 @@ export default function GameScreen() {
               </Pressable>
               <Pressable style={[styles.modalBtn, styles.modalBtnPrimary]} onPress={handleConfirmFleet}>
                 <Text style={styles.primaryButtonText}>
-                  {resolvedFleetShipCount === 0 ? 'Cancel Order' : 'Confirm'}
+                  {(resolvedFleetShipCount === 0 && (pendingFleet?.builderCount ?? 0) === 0)
+                    ? 'Cancel Order'
+                    : 'Confirm'}
                 </Text>
               </Pressable>
             </View>
@@ -6235,7 +8240,11 @@ export default function GameScreen() {
                   )}
                 </View>
               )}
-            <Pressable style={styles.planetDetailCard} onPress={() => {}}>
+            <View style={showBuildOrder ? styles.planetModalPair : styles.planetModalSingle}>
+            <Pressable
+              style={[styles.planetDetailCard, showBuildOrder && styles.planetDetailCardPaired]}
+              onPress={() => {}}
+            >
             <View style={styles.planetDetailHeader}>
               <View style={styles.planetDetailHeaderSpacer} />
               {selectedPlanet !== undefined && planetOutputMultiplier(selectedPlanet) > 1 && (
@@ -6278,8 +8287,18 @@ export default function GameScreen() {
                 </View>
               <View style={styles.troopsSummary}>
                 <Text style={styles.troopsSummaryValue}>{selectedPlanet?.shipCount ?? 0}</Text>
-                <Text style={styles.troopsSummaryLabel}>troops</Text>
+                <Text style={styles.troopsSummaryLabel}>
+                  {totalAnnihilation ? 'fighters' : 'troops'}
+                </Text>
               </View>
+              {totalAnnihilation && (
+                <View style={styles.troopsSummary}>
+                  <Text style={styles.troopsSummaryValue}>
+                    {selectedPlanet?.builderCount ?? 0}
+                  </Text>
+                  <Text style={styles.troopsSummaryLabel}>builders</Text>
+                </View>
+              )}
             </View>
 
             {!showingAiObserver && selectedPlanetSchedules.length > 0 && (
@@ -6420,6 +8439,14 @@ export default function GameScreen() {
                   minimumValue={0}
                   maximumValue={1}
                   value={selectedPlanet?.productionSlider ?? 0.5}
+                  onSlidingStart={() => {
+                    if ((selectedPlanet?.productionSlider ?? 0) <= 0) {
+                      setDeferBuildOrder(true);
+                    }
+                  }}
+                  onSlidingComplete={() => {
+                    setDeferBuildOrder(false);
+                  }}
                   onValueChange={(value) => {
                     if (planetModalPressLockedRef.current || selectedPlanet === undefined) {
                       return;
@@ -6431,16 +8458,31 @@ export default function GameScreen() {
                   thumbTintColor={COLORS.accent}
                 />
                 <Text style={styles.productionSplitLabel}>
-                  {Math.round((selectedPlanet?.productionSlider ?? 0.5) * 100)}% troops /{' '}
+                  {Math.round((selectedPlanet?.productionSlider ?? 0.5) * 100)}%{' '}
+                  {totalAnnihilation ? 'build time' : 'troops'} /{' '}
                   {100 - Math.round((selectedPlanet?.productionSlider ?? 0.5) * 100)}% gold
                 </Text>
                 <Text style={styles.productionOutputLabel}>
-                  ⚔ {formatProductionAmount(selectedPlanetLiveOutput.troops)} troops/turn · 💰{' '}
+                  {totalAnnihilation
+                    ? `${formatProductionAmount(selectedPlanetLiveOutput.troops)} build time/turn`
+                    : `⚔ ${formatProductionAmount(selectedPlanetLiveOutput.troops)} troops/turn`}
+                  {' · 💰 '}
                   {formatProductionAmount(selectedPlanetLiveOutput.gold)} gold/turn
                 </Text>
               </View>
             )}
           </Pressable>
+          {showBuildOrder && selectedPlanet !== undefined && (
+            <Pressable style={styles.buildOrderWrap} onPress={() => {}}>
+              <BuildOrderPanel
+                buildTimePerTurn={selectedPlanetLiveOutput.troops}
+                wholeBuildTime={wholeBuildTime}
+                plan={selectedPlanet.buildPlan}
+                onChangePlan={(plan) => setPlanetBuildPlan(selectedPlanet.id, plan)}
+              />
+            </Pressable>
+          )}
+            </View>
           {Platform.OS === 'web' && !planetModalArmed && (
             <View pointerEvents="auto" style={styles.planetModalOpeningShield} />
           )}
@@ -6451,8 +8493,9 @@ export default function GameScreen() {
       <Modal
         visible={
           selectedPlanet !== undefined &&
-          selectedPlanet.fogSight === 'scouted' &&
-          selectedPlanet.owner !== viewingPlayerId
+          selectedPlanet.owner !== viewingPlayerId &&
+          (selectedPlanet.fogSight === 'scouted' ||
+            normalizeVisibility(gameState.visibility) === 'classic')
         }
         transparent
         animationType="fade"
@@ -6490,16 +8533,20 @@ export default function GameScreen() {
                   {displayPlanetClass(selectedPlanet?.class ?? '')}
                 </Text>
               </View>
-              <View style={styles.troopsSummary}>
-                <Text style={styles.troopsSummaryValue}>{selectedPlanet?.shipCount ?? 0}</Text>
-                <Text style={styles.troopsSummaryLabel}>troops</Text>
-              </View>
+              {selectedPlanet?.fogSight === 'scouted' && (
+                <View style={styles.troopsSummary}>
+                  <Text style={styles.troopsSummaryValue}>{selectedPlanet?.shipCount ?? 0}</Text>
+                  <Text style={styles.troopsSummaryLabel}>troops</Text>
+                </View>
+              )}
             </View>
-            <Text style={styles.researchLine}>
-              {selectedPlanet === undefined
-                ? ''
-                : getOwnerName(selectedPlanet.owner, players)}
-            </Text>
+            {selectedPlanet?.fogSight === 'scouted' ? (
+              <Text style={styles.researchLine}>
+                {getOwnerName(selectedPlanet.owner, players)}
+              </Text>
+            ) : (
+              <Text style={styles.researchLine}>Owner and garrison unknown</Text>
+            )}
           </Pressable>
           {Platform.OS === 'web' && !planetModalArmed && (
             <View pointerEvents="auto" style={styles.planetModalOpeningShield} />
@@ -6529,6 +8576,12 @@ export default function GameScreen() {
                       ),
                     )
                   }
+                />
+              ) : activePlanetBattleEvent.kind === 'turret_defense' ? (
+                <TurretDefenseReportCard
+                  event={activePlanetBattleEvent}
+                  localHumanPlayerId={localHumanPlayerId}
+                  players={gameState.players}
                 />
               ) : (
                 <MultiwayBattleReportCard
@@ -6613,6 +8666,9 @@ export default function GameScreen() {
             </View>
             <Text style={styles.researchLine}>Gold: {perTurnPreview.gold}</Text>
             <Text style={styles.researchLine}>Troops: {perTurnPreview.troops}</Text>
+            {totalAnnihilation && (
+              <Text style={styles.researchLine}>Builders: {perTurnPreview.builders}</Text>
+            )}
             <Text style={styles.researchLine}>
               Research: {formatResearchAmount(perTurnPreview.research)}
             </Text>
@@ -6671,10 +8727,16 @@ export default function GameScreen() {
                     ? 'Hold fleet'
                     : order.redirectFleetId
                       ? 'Redirect fleet'
-                      : (originPlanet?.name ?? formatPlanetId(order.fromPlanetId));
-                  const destLabel = order.holdFleetId || order.redirectFleetId
-                    ? ''
-                    : (destPlanet?.name ?? (order.stops !== undefined ? 'space' : formatPlanetId(order.toPlanetId)));
+                      : order.splitFleetId
+                        ? 'Split fleet'
+                        : (originPlanet?.name ?? formatPlanetId(order.fromPlanetId));
+                  const destLabel =
+                    order.holdFleetId || order.redirectFleetId
+                      ? ''
+                      : (destPlanet?.name ??
+                        (order.stops !== undefined
+                          ? 'space'
+                          : formatPlanetId(order.toPlanetId)));
                   return (
                     <View
                       key={`fleet-${order.fromPlanetId}-${order.toPlanetId}-${queueIndex}`}
@@ -6683,7 +8745,7 @@ export default function GameScreen() {
                       <Text style={styles.queuedModalText} numberOfLines={1}>
                         {order.holdFleetId || order.redirectFleetId
                           ? originLabel
-                          : `${originLabel} → ${destLabel} · ${order.shipCount}`}
+                          : `${originLabel} → ${destLabel} · ${cargoLabel(order.shipCount, order.builderCount)}`}
                       </Text>
                       {!showingAiObserver && (
                         <Pressable onPress={() => cancelQueuedOrder(queueIndex)} hitSlop={8}>
@@ -7028,66 +9090,219 @@ export default function GameScreen() {
       )}
 
       {pathDraft?.pending !== null && pathDraft?.pending !== undefined && (
-        <View style={[styles.pathChoiceCard, { bottom: insets.bottom + 88 }]}>
-          {pathChoiceWarning && (
-            <Text style={styles.pathWarning}>
-              These troops will not be able to reach a planet from here.
-            </Text>
-          )}
-          <View style={styles.pathChoiceRow}>
-            <Pressable style={styles.pathChoiceButton} onPress={cancelPathPoint}>
-              <Text style={styles.pathChoiceButtonText}>Cancel</Text>
-            </Pressable>
-            <Pressable
-              style={[styles.pathChoiceButton, !canAddNextPath && styles.pathChoiceButtonDisabled]}
-              onPress={addNextPathPoint}
-              disabled={!canAddNextPath}
-            >
-              <Text style={styles.pathChoiceButtonText}>Add next path</Text>
-            </Pressable>
-            <Pressable
-              style={[styles.pathChoiceButton, styles.pathChoiceButtonPrimary]}
-              onPress={() => {
-                if (pathDraft.pending === null) {
-                  return;
-                }
-                commitDraftStops([...pathDraft.committed, pathDraft.pending]);
-              }}
-            >
-              <Text style={styles.pathChoiceButtonPrimaryText}>Confirm</Text>
-            </Pressable>
+        <View
+          style={[styles.pathChoiceCard, { bottom: insets.bottom + 88 }]}
+          pointerEvents="box-none"
+        >
+          <View pointerEvents="auto">
+            {pathChoiceWarning && (
+              <Text style={styles.pathWarning}>
+                These troops will not be able to reach a planet from here.
+              </Text>
+            )}
+            <View style={styles.pathChoiceRow}>
+              <Pressable style={styles.pathChoiceButton} onPress={cancelPathPoint}>
+                <Text style={styles.pathChoiceButtonText}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  styles.pathChoiceButton,
+                  !canAddNextPath && styles.pathChoiceButtonDisabled,
+                ]}
+                onPress={addNextPathPoint}
+                disabled={!canAddNextPath}
+              >
+                <Text style={styles.pathChoiceButtonText}>Add next path</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.pathChoiceButton, styles.pathChoiceButtonPrimary]}
+                onPress={() => {
+                  if (pathDraft.pending === null) {
+                    return;
+                  }
+                  commitDraftStops([...pathDraft.committed, pathDraft.pending]);
+                }}
+              >
+                <Text style={styles.pathChoiceButtonPrimaryText}>Confirm</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       )}
 
+      {structureTooltip !== null && (() => {
+        const liveSite =
+          (gameState?.spaceStructures ?? []).find(
+            (site) => site.id === structureTooltip.site.id,
+          ) ?? structureTooltip.site;
+        const parked = (gameState?.fleets ?? []).filter((fleet) =>
+          isFleetParkedOnStructure(fleet, liveSite),
+        );
+        const fighterCount =
+          liveSite.shipCount + parked.reduce((sum, fleet) => sum + fleet.shipCount, 0);
+        const builderCount =
+          liveSite.builderCount +
+          parked.reduce((sum, fleet) => sum + (fleet.builderCount ?? 0), 0);
+        const ownerTech =
+          gameState?.players.find((player) => player.id === liveSite.ownerId)?.techLevel ??
+          0;
+        const remnant = structureTooltip.remnant;
+        const canChooseCapture =
+          remnant === undefined &&
+          liveSite.awaitingCaptureChoice === true &&
+          localHumanPlayerId !== undefined &&
+          liveSite.ownerId === localHumanPlayerId &&
+          isHumanTurn &&
+          !isReadOnly;
+        const relatedBattle = humanCombatEvents.find(
+          (event) => event.planetId === liveSite.id,
+        );
+        // Show the full battle card above the build popup when this viewer fought here
+        // (especially losses on a turret they no longer hold).
+        const showBattleAbove =
+          relatedBattle !== undefined &&
+          localHumanPlayerId !== undefined &&
+          gameState !== null &&
+          getHumanBattleOutcomeIsVictory(
+            relatedBattle,
+            localHumanPlayerId,
+            gameState.players,
+          ) !== null;
+        const viewerOwnsSite =
+          remnant !== undefined
+            ? remnant.outcome === 'destroyed' &&
+              remnant.victorId === localHumanPlayerId
+            : localHumanPlayerId !== undefined && liveSite.ownerId === localHumanPlayerId;
+        return (
+          <StructureBuildTooltipOverlay
+            tooltip={{
+              ...structureTooltip,
+              site: liveSite,
+              remnant,
+            }}
+            techLevel={ownerTech}
+            fighterCount={fighterCount}
+            builderCount={builderCount}
+            isOwned={viewerOwnsSite}
+            battleEvent={showBattleAbove ? relatedBattle : undefined}
+            localHumanPlayerId={localHumanPlayerId}
+            players={gameState?.players}
+            turnEvents={turnReport}
+            actionsArmed={structureTooltipArmed}
+            onKeepCapture={
+              canChooseCapture
+                ? () => {
+                    if (structureTooltipPressLockedRef.current) {
+                      return;
+                    }
+                    keepSpaceStructure(liveSite.id);
+                    setStructureTooltip(null);
+                  }
+                : undefined
+            }
+            onScrapCapture={
+              canChooseCapture
+                ? () => {
+                    if (structureTooltipPressLockedRef.current) {
+                      return;
+                    }
+                    scrapSpaceStructure(liveSite.id);
+                    setStructureTooltip(null);
+                  }
+                : undefined
+            }
+            onShowRange={
+              viewerOwnsSite &&
+              remnant === undefined &&
+              liveSite.complete &&
+              liveSite.kind === 'turret'
+                ? () => {
+                    if (structureTooltipPressLockedRef.current) {
+                      return;
+                    }
+                    setPinnedTurretRangeId(liveSite.id);
+                    setStructureTooltip(null);
+                  }
+                : undefined
+            }
+            onDismiss={() => {
+              if (structureTooltipPressLockedRef.current) {
+                return;
+              }
+              setStructureTooltip(null);
+            }}
+          />
+        );
+      })()}
+
       {fleetTooltip !== null && gameState !== null && localHumanPlayerId !== undefined && (
         <FleetTooltipOverlay
-          tooltip={fleetTooltip}
+          tooltip={{
+            ...fleetTooltip,
+            fleet: (() => {
+              const live =
+                gameState.fleets.find((item) => item.id === fleetTooltip.fleet.id) ??
+                fleetTooltip.fleet;
+              const remaining = fleetRemainingAfterSplits(live, queuedOrders);
+              const holdQueued = queuedOrders.some(
+                (order) => order.holdFleetId === remaining.id,
+              );
+              if (remaining.holding === true || !holdQueued) {
+                return remaining;
+              }
+              // Queued Leave-here: show as holding until end-turn applies (or immediate hold).
+              return { ...remaining, holding: true, destinationPlanetId: '' };
+            })(),
+          }}
           players={gameState.players}
           localHumanPlayerId={localHumanPlayerId}
           onDismiss={dismissFleetTooltip}
           onLeave={
-            flexibleMovementEnabled(gameState.flexibleMovement) &&
+            flexibleMovementEnabled(gameState.flexibleMovement, gameState.gameType) &&
             isHumanTurn &&
             !isReadOnly &&
-            fleetTooltip.fleet.holding !== true &&
-            fleetCargoTotal(fleetTooltip.fleet) >= 1
+            (() => {
+              const live =
+                gameState.fleets.find((item) => item.id === fleetTooltip.fleet.id) ??
+                fleetTooltip.fleet;
+              const remaining = fleetRemainingAfterSplits(live, queuedOrders);
+              return (
+                remaining.holding !== true &&
+                !queuedOrders.some((order) => order.holdFleetId === remaining.id) &&
+                fleetCargoTotal(remaining) > 0
+              );
+            })()
               ? () => {
-                  queueFleetCourseChange({
-                    fromPlanetId: '',
-                    toPlanetId: '',
-                    shipCount: 0,
-                    holdFleetId: fleetTooltip.fleet.id,
-                  });
+                  const fleetId = fleetTooltip.fleet.id;
+                  const hasPeels = queuedOrders.some(
+                    (order) => order.splitFleetId === fleetId,
+                  );
+                  if (hasPeels) {
+                    // Keep peels; remainder stops in place at end of turn.
+                    queueFleetCourseChange({
+                      fromPlanetId: '',
+                      toPlanetId: '',
+                      shipCount: 0,
+                      holdFleetId: fleetId,
+                    });
+                  } else {
+                    holdFleet(fleetId);
+                  }
                   setFleetTooltip(null);
                 }
               : undefined
           }
           onSplit={
-            flexibleMovementEnabled(gameState.flexibleMovement) &&
+            flexibleMovementEnabled(gameState.flexibleMovement, gameState.gameType) &&
             isHumanTurn &&
             !isReadOnly &&
-            fleetCargoTotal(fleetTooltip.fleet) > 1
+            fleetCargoTotal(
+              fleetRemainingAfterSplits(
+                gameState.fleets.find((item) => item.id === fleetTooltip.fleet.id) ??
+                  fleetTooltip.fleet,
+                queuedOrders,
+              ),
+            ) > 1
               ? () => {
                   setPathDraft({
                     source: { kind: 'fleet', fleetId: fleetTooltip.fleet.id },
@@ -7101,7 +9316,6 @@ export default function GameScreen() {
               : undefined
           }
           onCancelSplit={
-            flexibleMovementEnabled(gameState.flexibleMovement) &&
             isHumanTurn &&
             !isReadOnly &&
             queuedOrders.some((order) => order.splitFleetId === fleetTooltip.fleet.id)
@@ -7116,8 +9330,143 @@ export default function GameScreen() {
                 }
               : undefined
           }
+          onBuild={
+            totalAnnihilation &&
+            isHumanTurn &&
+            !isReadOnly &&
+            (() => {
+              const live =
+                gameState.fleets.find((item) => item.id === fleetTooltip.fleet.id) ??
+                fleetTooltip.fleet;
+              const remaining = fleetRemainingAfterSplits(live, queuedOrders);
+              return (
+                (remaining.holding === true ||
+                  queuedOrders.some((order) => order.holdFleetId === remaining.id)) &&
+                remaining.ownerId === localHumanPlayerId &&
+                (remaining.builderCount ?? 0) > 0
+              );
+            })()
+              ? () => {
+                  const fleetId = fleetTooltip.fleet.id;
+                  const live = gameState.fleets.find((item) => item.id === fleetId);
+                  if (live !== undefined && live.holding !== true) {
+                    const hasPeels = queuedOrders.some(
+                      (order) => order.splitFleetId === fleetId,
+                    );
+                    if (hasPeels) {
+                      queueFleetCourseChange({
+                        fromPlanetId: '',
+                        toPlanetId: '',
+                        shipCount: 0,
+                        holdFleetId: fleetId,
+                      });
+                    } else {
+                      holdFleet(fleetId);
+                    }
+                  }
+                  setSpaceBuildError(null);
+                  setSpaceBuildFleetId(fleetId);
+                  setFleetTooltip(null);
+                }
+              : undefined
+          }
         />
       )}
+
+      <Modal
+        visible={spaceBuildFleetId !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={dismissSpaceBuildModal}
+      >
+        <Pressable style={styles.modalBackdrop} onPress={dismissSpaceBuildModal}>
+          <Pressable style={styles.modalCard} onPress={() => {}}>
+            <Text style={styles.modalTitle}>Build in space</Text>
+            <Text style={styles.modalRoute}>
+              Choose a project for the builders holding here.
+            </Text>
+            {(() => {
+              const fleet = gameState?.fleets.find((item) => item.id === spaceBuildFleetId);
+              const builders = fleet?.builderCount ?? 0;
+              const turns = spaceStructureTurnsRemaining(
+                {
+                  id: 'preview',
+                  kind: 'turret',
+                  position: { x: 0, y: 0 },
+                  ownerId: localHumanPlayerId ?? '',
+                  shipCount: 0,
+                  builderCount: builders,
+                  workDone: 0,
+                  workRequired: TURRET_BUILDER_TURNS,
+                  complete: false,
+                },
+                builders,
+              );
+              const gold = gameState?.players.find((p) => p.id === localHumanPlayerId)?.gold ?? 0;
+              const canAfford = gold >= TURRET_GOLD_COST;
+              return (
+                <View style={styles.spaceBuildOptionRow}>
+                  <Pressable
+                    style={[
+                      styles.spaceBuildOptionCard,
+                      canAfford && styles.spaceBuildOptionCardSelected,
+                      !canAfford && styles.spaceBuildOptionCardDisabled,
+                    ]}
+                    disabled={!canAfford}
+                    onPress={() => {
+                      if (spaceBuildFleetId === null) {
+                        return;
+                      }
+                      const error = startSpaceBuild(spaceBuildFleetId, 'turret');
+                      if (error !== null) {
+                        setSpaceBuildError(error);
+                        return;
+                      }
+                      setSpaceBuildFleetId(null);
+                      setSpaceBuildError(null);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Build ${spaceStructureLabel('turret')}`}
+                  >
+                    <View style={styles.spaceBuildOptionHeader}>
+                      <View style={styles.spaceBuildOptionIconBox}>
+                        <TurretIcon size={28} />
+                      </View>
+                      <View style={styles.spaceBuildOptionTitle}>
+                        <Text style={styles.spaceBuildOptionName}>
+                          {spaceStructureLabel('turret')}
+                        </Text>
+                        <Text style={styles.spaceBuildOptionCost}>
+                          Costs {spaceStructureGoldCost('turret')} gold
+                        </Text>
+                      </View>
+                    </View>
+                    <Text style={styles.spaceBuildOptionMeta}>
+                      {builders} builder{builders === 1 ? '' : 's'} · {turns} round
+                      {turns === 1 ? '' : 's'}
+                    </Text>
+                    {!canAfford && (
+                      <Text style={styles.spaceBuildOptionHint}>Not enough gold</Text>
+                    )}
+                  </Pressable>
+                </View>
+              );
+            })()}
+            {spaceBuildError !== null && (
+              <Text style={styles.pathWarning}>{spaceBuildError}</Text>
+            )}
+            <Pressable
+              style={[styles.modalBtn, styles.modalBtnSecondary, { marginTop: 12 }]}
+              onPress={dismissSpaceBuildModal}
+            >
+              <Text style={styles.modalBtnSecondaryText}>Cancel</Text>
+            </Pressable>
+            {Platform.OS === 'web' && !spaceBuildModalArmed && (
+              <View pointerEvents="auto" style={styles.planetModalOpeningShield} />
+            )}
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       {dragDistanceLabel !== null && (
         <View
@@ -7251,7 +9600,55 @@ export default function GameScreen() {
                     <Text style={{ fontSize: 220, opacity: 0.2, lineHeight: 260 }}>💀</Text>
                   </View>
                 )}
+                {pendingCaptureSites.map((site) => {
+                  const captureEvent = sortedBattleReportEvents.find(
+                    (event) => event.planetId === site.id,
+                  );
+                  const planetClass = classLabelForPlanet(
+                    gameState?.map.planets.find((p) => p.name === captureEvent?.planetName),
+                  );
+                  return (
+                    <View key={`capture-${site.id}`} style={styles.structureCaptureReportBlock}>
+                      {captureEvent?.kind === 'combat' ? (
+                        <BattleReportCard
+                          event={captureEvent}
+                          localHumanPlayerId={localHumanPlayerId}
+                          players={players}
+                          turnEvents={turnReport}
+                          homePlanetConquestHighlight={isHumanHomePlanetConquestVictory(
+                            captureEvent,
+                            localHumanPlayerId,
+                            players,
+                          )}
+                          planetClass={planetClass}
+                        />
+                      ) : captureEvent?.kind === 'multiway_combat' ? (
+                        <MultiwayBattleReportCard
+                          event={captureEvent}
+                          localHumanPlayerId={localHumanPlayerId}
+                          players={players}
+                          planetClass={planetClass}
+                        />
+                      ) : (
+                        <Text style={styles.structureCaptureReportLead}>
+                          You took an unfinished {spaceStructureLabel(site.kind)}.
+                        </Text>
+                      )}
+                      <StructureCaptureChoiceActions
+                        site={site}
+                        onKeep={() => keepSpaceStructure(site.id)}
+                        onScrap={() => scrapSpaceStructure(site.id)}
+                      />
+                    </View>
+                  );
+                })}
                 {sortedBattleReportEvents.map((event, index) => {
+                  if (
+                    event.planetId !== undefined &&
+                    pendingCaptureSiteIds.has(event.planetId)
+                  ) {
+                    return null;
+                  }
                   const planetClass = classLabelForPlanet(
                     gameState.map.planets.find((p) => p.name === event.planetName),
                   );
@@ -7276,6 +9673,17 @@ export default function GameScreen() {
                           players,
                         )}
                         planetClass={planetClass}
+                      />
+                    );
+                  }
+
+                  if (event.kind === 'turret_defense') {
+                    return (
+                      <TurretDefenseReportCard
+                        key={`turret-${event.planetId}-${index}`}
+                        event={event}
+                        localHumanPlayerId={localHumanPlayerId}
+                        players={players}
                       />
                     );
                   }
@@ -7470,6 +9878,23 @@ const styles = StyleSheet.create({
   },
   shipCountLabel: {
     position: 'absolute',
+    color: '#ffffff',
+    fontSize: SHIP_COUNT_FONT_SIZE,
+    lineHeight: SHIP_COUNT_FONT_SIZE + 1,
+    fontWeight: '700',
+  },
+  garrisonStack: {
+    position: 'absolute',
+  },
+  garrisonRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 1,
+  },
+  garrisonRowBelow: {
+    marginLeft: SHIP_COUNT_RIGHT_INSET + 1,
+  },
+  garrisonCount: {
     color: '#ffffff',
     fontSize: SHIP_COUNT_FONT_SIZE,
     lineHeight: SHIP_COUNT_FONT_SIZE + 1,
@@ -7776,6 +10201,12 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: COLORS.textMuted,
   },
+  battleReportTurretPlus: {
+    fontSize: 22,
+    fontWeight: '700',
+    color: COLORS.textMuted,
+    marginHorizontal: 2,
+  },
   battleReportRemainingRow: {
     marginTop: 12,
     alignItems: 'center',
@@ -7832,6 +10263,23 @@ const styles = StyleSheet.create({
     width: '90%',
     maxWidth: 360,
     alignItems: 'center',
+  },
+  planetModalSingle: {
+    width: '100%',
+    alignItems: 'center',
+  },
+  planetModalPair: {
+    width: '100%',
+    flexDirection: 'column',
+    alignItems: 'stretch',
+    gap: 12,
+  },
+  planetDetailCardPaired: {
+    width: '100%',
+    maxWidth: 360,
+  },
+  buildOrderWrap: {
+    width: '100%',
   },
   planetModalOpeningShield: {
     position: 'absolute',
@@ -8202,6 +10650,197 @@ const styles = StyleSheet.create({
     borderColor: COLORS.border,
     padding: 20,
     position: 'relative',
+  },
+  spaceStructureMarkerWrap: {
+    position: 'absolute',
+  },
+  spaceStructureMarker: {
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  structureTooltipStack: {
+    position: 'absolute',
+    zIndex: 20,
+    alignItems: 'stretch',
+    gap: 10,
+  },
+  structureTooltipCard: {
+    zIndex: 1,
+  },
+  structureBattleReportAbove: {
+    width: '100%',
+    backgroundColor: '#ffffff',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    padding: 10,
+  },
+  structureTooltipTitleRow: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
+  },
+  structureTooltipProgress: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    marginTop: 4,
+  },
+  structureOverwhelmRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 4,
+  },
+  structureOverwhelmText: {
+    marginTop: 0,
+  },
+  structureTooltipBattle: {
+    color: COLORS.text,
+    fontSize: 12,
+    marginTop: 4,
+    marginBottom: 2,
+    lineHeight: 16,
+  },
+  structureCaptureBang: {
+    position: 'absolute',
+    color: '#e6b422',
+    fontWeight: '800',
+    textAlign: 'center',
+    width: 12,
+    zIndex: 2,
+  },
+  structureRemnantXOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  structureRemnantX: {
+    color: '#e74c3c',
+    fontSize: 22,
+    fontWeight: '900',
+    textShadowColor: 'rgba(0,0,0,0.85)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2,
+  },
+  structureCaptureReportBlock: {
+    marginBottom: 12,
+  },
+  structureCaptureReportLead: {
+    color: COLORS.text,
+    fontSize: 14,
+    marginBottom: 8,
+    fontWeight: '600',
+  },
+  structureCaptureChoice: {
+    marginTop: 8,
+    marginBottom: 8,
+    padding: 12,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: 'rgba(230, 180, 34, 0.55)',
+    backgroundColor: 'rgba(230, 180, 34, 0.08)',
+  },
+  structureCaptureChoiceCompact: {
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(255,255,255,0.15)',
+  },
+  structureCaptureChoiceTitle: {
+    color: COLORS.text,
+    fontSize: 13,
+    fontWeight: '700',
+    marginBottom: 4,
+  },
+  structureCaptureChoiceBody: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    marginBottom: 4,
+  },
+  structureCaptureChoiceHint: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    marginBottom: 10,
+    lineHeight: 15,
+  },
+  structureCaptureChoiceActions: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  structureCaptureChoiceBtn: {
+    flex: 1,
+  },
+  structureRangeBtn: {
+    marginTop: 10,
+    alignSelf: 'stretch',
+  },
+  spaceBuildOptionRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+    marginTop: 12,
+  },
+  spaceBuildOptionCard: {
+    // Half-width slot so a second option can sit to the right.
+    width: '48%',
+    maxWidth: '48%',
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 10,
+    backgroundColor: '#ffffff',
+    padding: 10,
+  },
+  spaceBuildOptionCardSelected: {
+    borderColor: COLORS.accent,
+    backgroundColor: COLORS.accentDim,
+  },
+  spaceBuildOptionCardDisabled: {
+    opacity: 0.55,
+  },
+  spaceBuildOptionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  spaceBuildOptionIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: '#ffffff',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  spaceBuildOptionTitle: {
+    flex: 1,
+  },
+  spaceBuildOptionName: {
+    color: COLORS.text,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  spaceBuildOptionCost: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    marginTop: 1,
+  },
+  spaceBuildOptionMeta: {
+    color: COLORS.text,
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 10,
+    textAlign: 'center',
+  },
+  spaceBuildOptionHint: {
+    color: COLORS.defeat,
+    fontSize: 11,
+    textAlign: 'center',
+    marginTop: 4,
   },
   modalTitle: {
     color: COLORS.text,
@@ -8792,30 +11431,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '700',
   },
-  fleetTooltipInfoRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 8,
-  },
-  fleetTooltipInfoCopy: {
-    flex: 1,
-    gap: 4,
-    minWidth: 0,
-  },
-  fleetTooltipCancelSplit: {
-    marginTop: 1,
-    paddingVertical: 4,
-    paddingHorizontal: 8,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: COLORS.defeat,
-    backgroundColor: 'rgba(184, 48, 48, 0.08)',
-  },
-  fleetTooltipCancelSplitText: {
-    color: COLORS.defeat,
-    fontSize: 11,
-    fontWeight: '700',
-  },
   pathChoiceCard: {
     position: 'absolute',
     left: 16,
@@ -8893,6 +11508,31 @@ const styles = StyleSheet.create({
   fleetTooltipActionPrimaryText: {
     color: '#ffffff',
     fontSize: 14,
+    fontWeight: '700',
+  },
+  fleetTooltipInfoRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  fleetTooltipInfoCopy: {
+    flex: 1,
+    gap: 4,
+    minWidth: 0,
+  },
+  fleetTooltipCancelSplit: {
+    marginTop: 1,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: COLORS.defeat,
+    backgroundColor: 'rgba(184, 48, 48, 0.08)',
+  },
+  fleetTooltipCancelSplitText: {
+    color: COLORS.defeat,
+    fontSize: 11,
     fontWeight: '700',
   },
   fleetTooltipTurns: {

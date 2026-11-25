@@ -83,6 +83,26 @@ export type TurnEvent =
       planetId?: string;
       ownerName: string;
       troopsAdded: number;
+      /** Builders finished this turn. Total Annihilation only. */
+      buildersAdded?: number;
+    }
+  | {
+      /** Complete turret intercepted enemy fleets this round. */
+      kind: 'turret_defense';
+      planetName: string;
+      planetId: string;
+      position: Position;
+      ownerName: string;
+      victimName: string;
+      shipsHit: number;
+      shipsDestroyedByTurret: number;
+      garrisonShipsBefore: number;
+      garrisonLost: number;
+      turretDestroyed: boolean;
+      overflowCombat: boolean;
+      attackerWonOverflow: boolean;
+      remainingShips: number;
+      roundNumber?: number;
     };
 
 /**
@@ -106,17 +126,52 @@ export type PlanetMultiplierMode = 'off' | 'on';
  */
 export type FlexibleMovementMode = 'off' | 'on';
 
+/** A unit a factory can spend build time on. Fighters are the garrison in `shipCount`. */
+export type UnitKind = 'fighter' | 'builder';
+
+/**
+ * How a Total Annihilation factory spends its build time.
+ * One unit receives whatever time is left after the fixed counts.
+ * Absent on a planet means every whole point of time becomes a fighter.
+ */
+export interface PlanetBuildPlan {
+  remainder: UnitKind;
+  counts?: Partial<Record<UnitKind, number>>;
+}
+
+/**
+ * Which rule set a match uses.
+ * Absent on older saves, which play as classic.
+ */
+export type GameType = 'classic' | 'totalAnnihilation';
+
+export function normalizeGameType(value: string | undefined): GameType {
+  return value === 'totalAnnihilation' ? 'totalAnnihilation' : 'classic';
+}
+
+/** True when this match is marked as Total Annihilation. */
+export function isTotalAnnihilation(value: GameType | undefined): boolean {
+  return value === 'totalAnnihilation';
+}
+
+/** Total Annihilation always uses path/fuel movement; classic follows the setting. */
 export function flexibleMovementEnabled(
   value: FlexibleMovementMode | undefined,
+  gameType?: GameType,
 ): boolean {
+  if (isTotalAnnihilation(gameType)) {
+    return true;
+  }
   return value === 'on';
 }
 
-/** A corner or stop on a fleet path. `planetId` is set when the vertex is a planet. */
+/** A corner or stop on a fleet path. `planetId` / `structureId` mark a destination. */
 export interface RouteVertex {
   x: number;
   y: number;
   planetId?: string;
+  /** Open-space build site when this stop is a structure rather than a planet. */
+  structureId?: string;
 }
 
 /** Polyline a fleet is flying. Distance is in clicks from the first vertex. */
@@ -185,6 +240,16 @@ export interface Planet {
   owner: OwnerId;
   shipCount: number;
   troopAccumulator: number;
+  /**
+   * Builders garrisoned on this planet. Total Annihilation only.
+   * Absent means none. Fighters stay in `shipCount`.
+   */
+  builderCount?: number;
+  /**
+   * How this planet spends factory build time. Total Annihilation only.
+   * Absent means the remainder is fighters and nothing else is ordered.
+   */
+  buildPlan?: PlanetBuildPlan;
   buildings: Building[];
   buildingSlots: number;
   productionSlider: number;
@@ -240,6 +305,70 @@ export interface ScheduledMovement {
   stops?: RouteVertex[];
 }
 
+/** Structures that can be raised in open space. Total Annihilation only. */
+export type SpaceStructureKind = 'turret';
+
+/**
+ * An in-progress or finished build in open space.
+ * Incomplete sites keep a fighter/builder garrison and can be reinforced like a planet.
+ */
+export interface SpaceStructure {
+  id: string;
+  kind: SpaceStructureKind;
+  position: Position;
+  ownerId: OwnerId;
+  /** Fighter garrison protecting the site. */
+  shipCount: number;
+  /** Builders assigned to the site. They add one work unit each per round while incomplete. */
+  builderCount: number;
+  /**
+   * Builders that arrived since the last work tick. They are on site (and in builderCount)
+   * but do not contribute until the following construction tick.
+   */
+  idleBuilderCount?: number;
+  /** Builder-turns already spent. */
+  workDone: number;
+  /** Builder-turns needed to finish. Turret is 8. */
+  workRequired: number;
+  /** True once workDone reaches workRequired. */
+  complete: boolean;
+  /**
+   * Set after an enemy wins combat at an incomplete site.
+   * That player must keep or scrap the project before it progresses again.
+   */
+  awaitingCaptureChoice?: boolean;
+  /**
+   * Who owned this site before the current owner took it in combat/claim.
+   * Used when scrapping so the loser still gets a one-turn battle ghost.
+   */
+  capturedFromOwnerId?: OwnerId;
+}
+
+/**
+ * One-turn map memory of a space-structure fight.
+ * Captured sites show as a lost ghost for the former owner; destroyed sites
+ * (scrap or turret wipe) show with an X for both the former owner and victor
+ * so either can reopen the battle report.
+ */
+export interface StructureBattleRemnant {
+  id: string;
+  kind: SpaceStructureKind;
+  position: Position;
+  workDone: number;
+  workRequired: number;
+  complete: boolean;
+  previousOwnerId: OwnerId;
+  victorId: OwnerId;
+  /** Captured sites may still exist; destroyed ones were scrapped or wiped. */
+  outcome: 'captured' | 'destroyed';
+  createdRound: number;
+  /**
+   * Remnant stays through this round (both seats get a turn to see it), then
+   * is pruned. Wrap-time combat bumps this to the post-increment round.
+   */
+  expiresAfterRound: number;
+}
+
 /**
  * A group of ships in transit from one planet toward another, owned by a single player.
  */
@@ -247,7 +376,13 @@ export interface Fleet {
   id: string;
   ownerId: OwnerId;
   shipCount: number;
+  /** Builders traveling with these ships. Total Annihilation only. Absent means none. */
+  builderCount?: number;
   originPlanetId: string;
+  /**
+   * Destination planet id, or a space-structure id when flying to a build site.
+   * Empty while holding in space.
+   */
   destinationPlanetId: string;
   turnsRemaining: number;
   /** Total turns from dispatch to arrival (same value as turnsRemaining at creation). */
@@ -369,6 +504,8 @@ export interface GameState {
   planetMultipliers?: PlanetMultiplierMode;
   /** Absent on older saves. Treated as off, so fleets fly straight from planet to planet. */
   flexibleMovement?: FlexibleMovementMode;
+  /** Absent on older saves. Treated as classic until a match is created as Total Annihilation. */
+  gameType?: GameType;
   status: 'active' | 'finished';
   winnerId: string | null;
   /** Persistent fog-of-war brain state for each AI player. Keyed by player id. */
@@ -394,4 +531,14 @@ export interface GameState {
    * Absent on older saves.
    */
   scheduledMovements?: ScheduledMovement[];
+  /**
+   * Open-space builds (turrets, later more). Total Annihilation only.
+   * Absent on older saves and classic matches.
+   */
+  spaceStructures?: SpaceStructure[];
+  /**
+   * Recent structure fights still drawn on the map for one round.
+   * Absent on older saves.
+   */
+  structureBattleRemnants?: StructureBattleRemnant[];
 }

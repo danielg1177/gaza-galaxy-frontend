@@ -382,4 +382,50 @@ assert.equal(
   'scouted',
 );
 
+const turretLoss: TurnEvent = {
+  kind: 'turret_defense',
+  planetName: 'Enemy Turret',
+  planetId: 'structure-turret-1',
+  position: { x: 20, y: 0 },
+  ownerName: 'enemy',
+  victimName: 'viewer',
+  shipsHit: 4,
+  shipsDestroyedByTurret: 4,
+  garrisonShipsBefore: 2,
+  garrisonLost: 0,
+  turretDestroyed: false,
+  overflowCombat: false,
+  attackerWonOverflow: false,
+  remainingShips: 2,
+};
+const withTurret: GameState = {
+  ...state([home], [], 'fog'),
+  spaceStructures: [
+    {
+      id: 'structure-turret-1',
+      kind: 'turret',
+      position: { x: 20, y: 0 },
+      ownerId: 'enemy',
+      shipCount: 2,
+      builderCount: 0,
+      workDone: 3,
+      workRequired: 3,
+      complete: true,
+    },
+  ],
+};
+assert.equal(
+  (applyVisibility(withTurret, 'viewer').spaceStructures ?? []).length,
+  0,
+);
+const turretRevealIds = collectBattleLossRevealIds(
+  [turretLoss],
+  'viewer',
+  withTurret.players,
+  withTurret,
+);
+const afterTurretLoss = applyVisibility(withTurret, 'viewer', turretRevealIds);
+assert.equal((afterTurretLoss.spaceStructures ?? []).length, 1);
+assert.equal((afterTurretLoss.spaceStructures ?? [])[0]?.shipCount, 2);
+
 console.log('visibility checks passed');

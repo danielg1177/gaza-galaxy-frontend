@@ -1,5 +1,15 @@
 import { planetOutputMultiplier } from './planetMultipliers';
-import type { GameMap, Planet, PlanetClass, Player, TurnEvent } from './types';
+import {
+  isTotalAnnihilation,
+  type GameMap,
+  type GameType,
+  type Planet,
+  type PlanetBuildPlan,
+  type PlanetClass,
+  type Player,
+  type TurnEvent,
+  type UnitKind,
+} from './types';
 
 export const FACTORY_GOLD_COST = 200;
 export const RESEARCH_LAB_GOLD_COST = 250;
@@ -77,6 +87,98 @@ export function scaledBuildingCost(
   return Math.round(base * planetOutputMultiplier(planet));
 }
 
+/** Build time spent to finish one unit. A fighter costs the same as one classic troop. */
+export const UNIT_BUILD_TIME: Record<UnitKind, number> = {
+  fighter: 1,
+  builder: 5,
+};
+
+export const UNIT_LABEL: Record<UnitKind, string> = {
+  fighter: 'Fighter',
+  builder: 'Builder',
+};
+
+const UNIT_KINDS: readonly UnitKind[] = ['fighter', 'builder'];
+
+function wholeCount(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.max(0, Math.floor(value));
+}
+
+/** Absent plans spend every whole point of build time on fighters. */
+export function normalizeBuildPlan(plan: PlanetBuildPlan | undefined): PlanetBuildPlan {
+  const remainder = plan?.remainder === 'builder' ? 'builder' : 'fighter';
+  const counts: Partial<Record<UnitKind, number>> = {};
+  for (const kind of UNIT_KINDS) {
+    if (kind === remainder) {
+      continue;
+    }
+    const count = wholeCount(plan?.counts?.[kind]);
+    if (count > 0) {
+      counts[kind] = count;
+    }
+  }
+  return { remainder, counts };
+}
+
+/**
+ * Spends whole build time on fixed counts first, then on the remainder unit.
+ * Time that cannot buy another remainder unit is returned as `unspent`.
+ */
+export function allocateBuildTime(
+  wholeTime: number,
+  plan: PlanetBuildPlan | undefined,
+): { fighter: number; builder: number; unspent: number } {
+  const resolved = normalizeBuildPlan(plan);
+  let left = wholeCount(wholeTime);
+  const built: Record<UnitKind, number> = { fighter: 0, builder: 0 };
+  for (const kind of UNIT_KINDS) {
+    if (kind === resolved.remainder) {
+      continue;
+    }
+    const cost = UNIT_BUILD_TIME[kind];
+    const count = Math.min(resolved.counts?.[kind] ?? 0, Math.floor(left / cost));
+    built[kind] = count;
+    left -= count * cost;
+  }
+  const remainderCost = UNIT_BUILD_TIME[resolved.remainder];
+  const extra = Math.floor(left / remainderCost);
+  built[resolved.remainder] += extra;
+  left -= extra * remainderCost;
+  return { fighter: built.fighter, builder: built.builder, unspent: left };
+}
+
+export function planWithRemainder(
+  plan: PlanetBuildPlan | undefined,
+  remainder: UnitKind,
+): PlanetBuildPlan {
+  const resolved = normalizeBuildPlan(plan);
+  return normalizeBuildPlan({
+    remainder,
+    counts: resolved.counts,
+  });
+}
+
+export function planWithCount(
+  plan: PlanetBuildPlan | undefined,
+  kind: UnitKind,
+  count: number,
+): PlanetBuildPlan {
+  const resolved = normalizeBuildPlan(plan);
+  if (resolved.remainder === kind) {
+    return resolved;
+  }
+  return normalizeBuildPlan({
+    remainder: resolved.remainder,
+    counts: {
+      ...resolved.counts,
+      [kind]: wholeCount(count),
+    },
+  });
+}
+
 export function computeFactoryOutputs(
   factories: number,
   planetClass: PlanetClass,
@@ -110,8 +212,10 @@ export function previewPlayerProduction(
   map: GameMap,
   playerId: string,
   currentRound: number,
-): { troops: number; gold: number; research: number } {
+  gameType?: GameType,
+): { troops: number; builders: number; gold: number; research: number } {
   let troops = 0;
+  let builders = 0;
   let gold = 0;
   let research = 0;
 
@@ -130,14 +234,23 @@ export function previewPlayerProduction(
     );
 
     const troopAccumulator = planet.troopAccumulator + rawTroopOutput;
-    troops += Math.floor(troopAccumulator);
+    const wholeTime = Math.floor(troopAccumulator);
+    let fightersAdded = wholeTime;
+    let buildersAdded = 0;
+    if (isTotalAnnihilation(gameType)) {
+      const allocation = allocateBuildTime(wholeTime, planet.buildPlan);
+      fightersAdded = allocation.fighter;
+      buildersAdded = allocation.builder;
+    }
+    troops += fightersAdded;
+    builders += buildersAdded;
     gold += Math.floor(rawGoldOutput);
     research = roundToHundredth(
       research + labs * RESEARCH_LAB_POINTS_PER_TURN * outputMultiplier,
     );
   }
 
-  return { troops, gold, research };
+  return { troops, builders, gold, research };
 }
 
 export function runProduction(
@@ -145,6 +258,7 @@ export function runProduction(
   players: Player[],
   currentRound: number,
   events?: TurnEvent[],
+  gameType?: GameType,
 ): { map: GameMap; players: Player[] } {
   const playerById = new Map(players.map((player) => [player.id, player]));
   const goldTotals = new Map(players.map((player) => [player.id, player.gold]));
@@ -192,16 +306,25 @@ export function runProduction(
     );
 
     let troopAccumulator = planet.troopAccumulator + rawTroopOutput;
-    const wholeTroops = Math.floor(troopAccumulator);
-    troopAccumulator -= wholeTroops;
+    const wholeTime = Math.floor(troopAccumulator);
+    let banked = troopAccumulator - wholeTime;
+    let fightersAdded = wholeTime;
+    let buildersAdded = 0;
+    if (isTotalAnnihilation(gameType)) {
+      const allocation = allocateBuildTime(wholeTime, planet.buildPlan);
+      fightersAdded = allocation.fighter;
+      buildersAdded = allocation.builder;
+      banked += allocation.unspent;
+    }
 
-    if (wholeTroops >= 1 && events !== undefined) {
+    if ((fightersAdded > 0 || buildersAdded > 0) && events !== undefined) {
       events.push({
         kind: 'troop_produced',
         planetName: planet.name,
         planetId: planet.id,
         ownerName: owner.name,
-        troopsAdded: wholeTroops,
+        troopsAdded: fightersAdded,
+        ...(buildersAdded > 0 ? { buildersAdded } : {}),
       });
     }
 
@@ -214,10 +337,15 @@ export function runProduction(
       roundToHundredth((researchTotals.get(planet.owner) ?? 0) + researchGained),
     );
 
+    const nextBuilderCount = (planet.builderCount ?? 0) + buildersAdded;
     return {
       ...planet,
-      troopAccumulator,
-      shipCount: planet.shipCount + wholeTroops,
+      troopAccumulator: banked,
+      shipCount: planet.shipCount + fightersAdded,
+      ...(isTotalAnnihilation(gameType) &&
+      (planet.builderCount !== undefined || buildersAdded > 0)
+        ? { builderCount: nextBuilderCount }
+        : {}),
     };
   });
 

@@ -37,6 +37,7 @@ export interface ApiMapConfig {
   visibility?: string;
   planetMultipliers?: string;
   flexibleMovement?: string;
+  gameType?: string;
 }
 
 export interface ApiGame {
@@ -102,7 +103,8 @@ export interface InProgressTurnPayload {
     fromPlanetId: string;
     toPlanetId: string;
     shipCount: number;
-    stops?: Array<{ x: number; y: number; planetId?: string }>;
+    builderCount?: number;
+    stops?: Array<{ x: number; y: number; planetId?: string; structureId?: string }>;
     holdFleetId?: string;
     redirectFleetId?: string;
     splitFleetId?: string;
@@ -137,6 +139,7 @@ export interface CreateGamePayload {
     visibility?: string;
     planetMultipliers?: string;
     flexibleMovement?: string;
+    gameType?: string;
   };
   playerSlots: Array<{
     type: 'human' | 'ai';

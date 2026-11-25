@@ -20,6 +20,20 @@ import {
 import { scaledBuildingCost } from './productionEngine';
 import { runProduction } from './productionEngine';
 import { isAiControlled } from './playerControl';
+import {
+  absorbHoldingFleetsAtStructures,
+  advanceSpaceStructureWork,
+  applyTurretInterceptions,
+  createSpaceStructure,
+  createStructureBattleRemnant,
+  findSpaceStructure,
+  isSpaceStructureId,
+  pruneStructureBattleRemnants,
+  resolveStructureArrival,
+  spaceStructureGoldCost,
+  updateSpaceStructure,
+  upsertStructureBattleRemnant,
+} from './spaceStructureEngine';
 import type {
   BuildingType,
   Fleet,
@@ -29,6 +43,9 @@ import type {
   Player,
   RouteVertex,
   ScheduledMovement,
+  SpaceStructure,
+  SpaceStructureKind,
+  StructureBattleRemnant,
   TurnEvent,
 } from './types';
 import { flexibleMovementEnabled } from './types';
@@ -41,6 +58,8 @@ export type PlayerAction =
       fromPlanetId: string;
       toPlanetId: string;
       shipCount: number;
+      /** Builders sent with the fighters. Absent means none. */
+      builderCount?: number;
       /** Path after the origin. Absent for a straight flight. */
       stops?: RouteVertex[];
     }
@@ -50,10 +69,19 @@ export type PlayerAction =
       type: 'SPLIT_FLEET';
       fleetId: string;
       shipCount: number;
+      /** Builders peeled into the new fleet. Absent means none. */
+      builderCount?: number;
       stops: RouteVertex[];
     }
   | { type: 'BUILD'; planetId: string; buildingType: BuildingType }
   | { type: 'SET_PRODUCTION_SLIDER'; planetId: string; value: number }
+  | {
+      type: 'START_SPACE_BUILD';
+      fleetId: string;
+      kind: SpaceStructureKind;
+    }
+  | { type: 'KEEP_SPACE_STRUCTURE'; structureId: string }
+  | { type: 'SCRAP_SPACE_STRUCTURE'; structureId: string }
   | { type: 'END_TURN' };
 
 export interface TurnInput {
@@ -80,7 +108,11 @@ function hashSeed(n: number): number {
   return (h ^ (h >>> 16)) >>> 0;
 }
 
-function groupArrivalsByDestination(arrivals: Fleet[], map: GameMap): Map<string, Fleet[]> {
+function groupArrivalsByDestination(
+  arrivals: Fleet[],
+  map: GameMap,
+  spaceStructures: SpaceStructure[] = [],
+): Map<string, Fleet[]> {
   const destinationOrder: string[] = [];
   const byDestination = new Map<string, Fleet[]>();
 
@@ -109,16 +141,22 @@ function groupArrivalsByDestination(arrivals: Fleet[], map: GameMap): Map<string
     const merged: Fleet[] = [];
     for (const ownerFleets of byOwner.values()) {
       const first = ownerFleets[0];
-      const shipCount = ownerFleets.reduce((sum, f) => sum + f.shipCount, 0);
-      merged.push({ ...first, shipCount });
+      const shipCount = ownerFleets.reduce((sum, fleet) => sum + fleet.shipCount, 0);
+      const builderCount = ownerFleets.reduce((sum, fleet) => sum + (fleet.builderCount ?? 0), 0);
+      merged.push({
+        ...first,
+        shipCount,
+        ...(builderCount > 0 ? { builderCount } : {}),
+      });
     }
 
     const planet = findPlanet(map, destinationPlanetId);
-    const planetOwner = planet?.owner;
+    const structure = findSpaceStructure(spaceStructures, destinationPlanetId);
+    const destinationOwner = planet?.owner ?? structure?.ownerId;
 
     merged.sort((a, b) => {
-      const aIsOwner = a.ownerId === planetOwner;
-      const bIsOwner = b.ownerId === planetOwner;
+      const aIsOwner = a.ownerId === destinationOwner;
+      const bIsOwner = b.ownerId === destinationOwner;
       if (aIsOwner && !bIsOwner) {
         return -1;
       }
@@ -134,13 +172,28 @@ function groupArrivalsByDestination(arrivals: Fleet[], map: GameMap): Map<string
   return grouped;
 }
 
-function groupAndSortArrivals(arrivals: Fleet[], map: GameMap): Fleet[] {
-  return [...groupArrivalsByDestination(arrivals, map).values()].flat();
+function groupAndSortArrivals(
+  arrivals: Fleet[],
+  map: GameMap,
+  spaceStructures: SpaceStructure[] = [],
+): Fleet[] {
+  return [...groupArrivalsByDestination(arrivals, map, spaceStructures).values()].flat();
 }
 
-function countTotalCombatants(destFleets: Fleet[], planet: Planet | undefined): number {
+function countTotalCombatants(
+  destFleets: Fleet[],
+  planet: Planet | undefined,
+  structure?: SpaceStructure,
+): number {
   const arrivalOwners = new Set(destFleets.map((f) => f.ownerId));
-  if (planet !== undefined && planet.owner !== 'neutral' && !arrivalOwners.has(planet.owner)) {
+  const garrisonOwner = planet?.owner ?? structure?.ownerId;
+  const garrisonShips = planet?.shipCount ?? structure?.shipCount ?? 0;
+  if (
+    garrisonOwner !== undefined &&
+    garrisonOwner !== 'neutral' &&
+    garrisonShips > 0 &&
+    !arrivalOwners.has(garrisonOwner)
+  ) {
     return arrivalOwners.size + 1;
   }
   return arrivalOwners.size;
@@ -150,41 +203,29 @@ function buildCombatantList(destFleets: Fleet[], planet: Planet | undefined): Mu
   const combatants: MultiwayCombatant[] = [];
   if (planet !== undefined && planet.owner !== 'neutral') {
     let garrisonShips = planet.shipCount;
-    const ownerArriving = destFleets.find((f) => f.ownerId === planet.owner);
+    let garrisonBuilders = planet.builderCount ?? 0;
+    const ownerArriving = destFleets.find((fleet) => fleet.ownerId === planet.owner);
     if (ownerArriving !== undefined) {
       garrisonShips += ownerArriving.shipCount;
+      garrisonBuilders += ownerArriving.builderCount ?? 0;
     }
-    combatants.push({ ownerId: planet.owner, ships: garrisonShips });
+    combatants.push({
+      ownerId: planet.owner,
+      ships: garrisonShips,
+      ...(garrisonBuilders > 0 ? { builders: garrisonBuilders } : {}),
+    });
   }
   for (const fleet of destFleets) {
     if (planet === undefined || fleet.ownerId !== planet.owner) {
-      combatants.push({ ownerId: fleet.ownerId, ships: fleet.shipCount });
+      const builders = fleet.builderCount ?? 0;
+      combatants.push({
+        ownerId: fleet.ownerId,
+        ships: fleet.shipCount,
+        ...(builders > 0 ? { builders } : {}),
+      });
     }
   }
   return combatants;
-}
-
-export function advanceToNextNonEliminatedPlayer(state: GameState): GameState {
-  return {
-    ...state,
-    currentPlayerId: nextNonEliminatedPlayerId(state.players, state.currentPlayerId),
-  };
-}
-
-function nextNonEliminatedPlayerId(players: Player[], currentPlayerId: string): string {
-  const currentIndex = players.findIndex((p) => p.id === currentPlayerId);
-  if (currentIndex === -1) {
-    throw new Error(`Current player ${currentPlayerId} not found in players list`);
-  }
-
-  for (let offset = 1; offset <= players.length; offset++) {
-    const candidate = players[(currentIndex + offset) % players.length];
-    if (!candidate.isEliminated) {
-      return candidate.id;
-    }
-  }
-
-  return currentPlayerId;
 }
 
 function isPlayerEliminated(players: Player[], playerId: string): boolean {
@@ -206,16 +247,12 @@ function livingOwnerFleets(fleets: Fleet[], players: Player[]): Fleet[] {
   return fleets.filter((fleet) => !isPlayerEliminated(players, fleet.ownerId));
 }
 
-/**
- * Resolve arrivals one destination at a time. Home-planet elimination can mark an
- * owner mid-batch; discard their later fleets and re-forfeit after the pass so
- * they cannot keep same-turn conquests.
- */
 function applyArrivalsAtDestinations(
   arrivalsByDest: Map<string, Fleet[]>,
   map: GameMap,
   players: Player[],
   fleetsInTransit: Fleet[],
+  spaceStructures: SpaceStructure[],
   seed: number,
   roundNumber: number,
   events: TurnEvent[],
@@ -224,22 +261,86 @@ function applyArrivalsAtDestinations(
   map: GameMap;
   players: Player[];
   fleets: Fleet[];
+  spaceStructures: SpaceStructure[];
   combatRngCounter: number;
+  battleRemnants: StructureBattleRemnant[];
 } {
   let nextMap = map;
   let nextPlayers = players;
   let nextFleets = fleetsInTransit;
+  let nextStructures = spaceStructures;
   let combatRngCounter = combatRngCounterStart;
+  const battleRemnants: StructureBattleRemnant[] = [];
 
-  for (const [destPlanetId, destFleets] of arrivalsByDest) {
+  for (const [destId, destFleets] of arrivalsByDest) {
+    // Home-planet elimination can mark an owner mid-batch; discard their later
+    // arrivals so they cannot re-capture after forfeit.
     const activeFleets = livingOwnerFleets(destFleets, nextPlayers);
     if (activeFleets.length === 0) {
       continue;
     }
 
-    const destPlanet = findPlanet(nextMap, destPlanetId);
-    const totalCombatants = countTotalCombatants(activeFleets, destPlanet);
+    const destPlanet = findPlanet(nextMap, destId);
+    const destStructure = findSpaceStructure(nextStructures, destId);
 
+    if (destStructure !== undefined) {
+      for (let i = 0; i < activeFleets.length; i++) {
+        const fleet = activeFleets[i];
+        if (isPlayerEliminated(nextPlayers, fleet.ownerId)) {
+          continue;
+        }
+        const combatRng = mulberry32(hashSeed(seed + roundNumber * 10000 + combatRngCounter * 100));
+        combatRngCounter += 1;
+        const result = resolveStructureArrival(
+          combatRng,
+          fleet,
+          nextStructures,
+          destId,
+          roundNumber,
+          events,
+          nextPlayers,
+        );
+        nextStructures = result.structures;
+        if (result.battleRemnant !== undefined) {
+          battleRemnants.push(result.battleRemnant);
+        }
+      }
+      continue;
+    }
+
+    // Structure was destroyed this turn (e.g. turret overflow) before arrivals
+    // resolved — park survivors in space instead of treating it as a planet.
+    if (destPlanet === undefined && isSpaceStructureId(destId)) {
+      const remnant = battleRemnants.find((item) => item.id === destId);
+      for (const fleet of activeFleets) {
+        if (isPlayerEliminated(nextPlayers, fleet.ownerId)) {
+          continue;
+        }
+        const end = fleet.course?.vertices[fleet.course.vertices.length - 1];
+        const position = remnant?.position ??
+          (end !== undefined ? { x: end.x, y: end.y } : { x: 0, y: 0 });
+        nextFleets = [
+          ...nextFleets,
+          {
+            ...fleet,
+            destinationPlanetId: '',
+            holding: true,
+            turnsRemaining: 1,
+            course: {
+              vertices: [{ x: position.x, y: position.y }],
+              distanceTraveled: 0,
+            },
+          },
+        ];
+      }
+      continue;
+    }
+
+    if (destPlanet === undefined) {
+      continue;
+    }
+
+    const totalCombatants = countTotalCombatants(activeFleets, destPlanet);
     if (totalCombatants >= 3) {
       const combatants = buildCombatantList(activeFleets, destPlanet);
       const combatRng = mulberry32(hashSeed(seed + roundNumber * 10000 + combatRngCounter * 100));
@@ -248,7 +349,7 @@ function applyArrivalsAtDestinations(
         combatRng,
         combatants,
         nextMap,
-        destPlanetId,
+        destId,
         roundNumber,
         events,
         nextPlayers,
@@ -297,6 +398,8 @@ function applyArrivalsAtDestinations(
     }
   }
 
+  // Clear any mid-batch re-capture by an owner who was eliminated earlier in
+  // this same arrival pass, and drop their leftover fleets.
   nextMap = forfeitAllEliminatedPlayers(nextMap, nextPlayers);
   nextFleets = livingOwnerFleets(nextFleets, nextPlayers);
 
@@ -304,8 +407,33 @@ function applyArrivalsAtDestinations(
     map: nextMap,
     players: nextPlayers,
     fleets: nextFleets,
+    spaceStructures: nextStructures,
     combatRngCounter,
+    battleRemnants,
   };
+}
+
+export function advanceToNextNonEliminatedPlayer(state: GameState): GameState {
+  return {
+    ...state,
+    currentPlayerId: nextNonEliminatedPlayerId(state.players, state.currentPlayerId),
+  };
+}
+
+function nextNonEliminatedPlayerId(players: Player[], currentPlayerId: string): string {
+  const currentIndex = players.findIndex((p) => p.id === currentPlayerId);
+  if (currentIndex === -1) {
+    throw new Error(`Current player ${currentPlayerId} not found in players list`);
+  }
+
+  for (let offset = 1; offset <= players.length; offset++) {
+    const candidate = players[(currentIndex + offset) % players.length];
+    if (!candidate.isEliminated) {
+      return candidate.id;
+    }
+  }
+
+  return currentPlayerId;
 }
 
 function clampVertex(vertex: RouteVertex, map: GameMap): RouteVertex {
@@ -317,14 +445,18 @@ function clampVertex(vertex: RouteVertex, map: GameMap): RouteVertex {
 }
 
 function launchVertices(
-  origin: Planet,
+  origin: { position: { x: number; y: number }; id?: string; structureId?: string },
   stops: RouteVertex[] | undefined,
   map: GameMap,
 ): RouteVertex[] {
   const start: RouteVertex = {
     x: origin.position.x,
     y: origin.position.y,
-    planetId: origin.id,
+    ...(origin.structureId !== undefined
+      ? { structureId: origin.structureId }
+      : origin.id !== undefined
+        ? { planetId: origin.id }
+        : {}),
   };
   const path = [start];
   for (const stop of stops ?? []) {
@@ -350,7 +482,7 @@ function attachFlexibleCourse(
   const end = vertices[vertices.length - 1];
   return {
     ...fleet,
-    destinationPlanetId: end?.planetId ?? '',
+    destinationPlanetId: end?.planetId ?? end?.structureId ?? '',
     turnsRemaining: turns,
     totalTurns: turns,
     course: { vertices, distanceTraveled: 0 },
@@ -377,7 +509,7 @@ function assertFuelPath(vertices: RouteVertex[], fuelClicks: number): void {
   }
 }
 
-function processSendFleet(
+export function processSendFleet(
   map: GameMap,
   fleets: Fleet[],
   action: Extract<PlayerAction, { type: 'SEND_FLEET' }>,
@@ -387,90 +519,327 @@ function processSendFleet(
   roundNumber: number,
   fleetIndex: number,
   flexible: boolean,
-): { map: GameMap; fleets: Fleet[] } {
-  const origin = findPlanet(map, action.fromPlanetId);
-  if (origin === undefined) {
-    throw new Error(`Origin planet not found: ${action.fromPlanetId}`);
+  spaceStructures: SpaceStructure[] = [],
+): { map: GameMap; fleets: Fleet[]; spaceStructures: SpaceStructure[] } {
+  const originPlanet = findPlanet(map, action.fromPlanetId);
+  const originStructure = isSpaceStructureId(action.fromPlanetId)
+    ? findSpaceStructure(spaceStructures, action.fromPlanetId)
+    : undefined;
+  if (originPlanet === undefined && originStructure === undefined) {
+    throw new Error(`Origin not found: ${action.fromPlanetId}`);
   }
-  if (origin.owner !== playerId) {
+  if (originPlanet !== undefined && originPlanet.owner !== playerId) {
     throw new Error(`Origin planet ${action.fromPlanetId} is not owned by player ${playerId}`);
   }
-  
-  const destination =
+  if (originStructure !== undefined && originStructure.ownerId !== playerId) {
+    throw new Error(`Origin structure ${action.fromPlanetId} is not owned by player ${playerId}`);
+  }
+  if (originStructure?.awaitingCaptureChoice === true) {
+    throw new Error('Resolve the captured structure before launching ships from it');
+  }
+
+  const originPosition =
+    originPlanet?.position ?? originStructure!.position;
+  const originShipCount = originPlanet?.shipCount ?? originStructure!.shipCount;
+  // Planets often omit builderCount (classic). Do not fall through to originStructure
+  // with ?? — that reads .builderCount on undefined when the origin is a planet.
+  const originBuilderCount =
+    originPlanet !== undefined
+      ? (originPlanet.builderCount ?? 0)
+      : (originStructure?.builderCount ?? 0);
+  const originLabel = originPlanet?.name ?? 'build site';
+
+  const destPlanet =
     action.toPlanetId.length > 0 ? findPlanet(map, action.toPlanetId) : undefined;
+  const destStructure =
+    action.toPlanetId.length > 0 && isSpaceStructureId(action.toPlanetId)
+      ? findSpaceStructure(spaceStructures, action.toPlanetId)
+      : undefined;
   const usingPath = flexible && action.stops !== undefined && action.stops.length > 0;
   if (!usingPath) {
-    if (destination === undefined) {
-      throw new Error(`Destination planet not found: ${action.toPlanetId}`);
+    if (destPlanet === undefined && destStructure === undefined) {
+      throw new Error(`Destination not found: ${action.toPlanetId}`);
     }
     if (action.fromPlanetId === action.toPlanetId) {
-      throw new Error('Origin and destination planets must be different');
+      throw new Error('Origin and destination must be different');
     }
   }
-  
-  if (action.shipCount < 1) {
+
+  if (action.shipCount < 0) {
+    throw new Error('shipCount must be at least 0');
+  }
+  const builders = Math.max(0, Math.floor(action.builderCount ?? 0));
+  if (action.shipCount < 1 && builders < 1) {
     throw new Error('shipCount must be at least 1');
   }
-  if (action.shipCount > origin.shipCount) {
+  if (action.shipCount > originShipCount) {
     throw new Error(
-      `Cannot send ${action.shipCount} ships from ${origin.name}; ${origin.name} only has ${origin.shipCount} ships`,
+      `Cannot send ${action.shipCount} ships from ${originLabel}; only ${originShipCount} ships`,
+    );
+  }
+  if (builders > originBuilderCount) {
+    throw new Error(
+      `Cannot send ${builders} builders from ${originLabel}; only ${originBuilderCount} builders`,
     );
   }
 
+  const destPosition = destPlanet?.position ?? destStructure?.position;
   const player = players.find((p) => p.id === playerId);
   const range = effectiveRange(player?.techLevel ?? 0);
   const speed = effectiveSpeed(player?.techLevel ?? 0);
+  const destStop: RouteVertex[] | undefined =
+    destPlanet !== undefined
+      ? [{ x: destPlanet.position.x, y: destPlanet.position.y, planetId: destPlanet.id }]
+      : destStructure !== undefined
+        ? [
+            {
+              x: destStructure.position.x,
+              y: destStructure.position.y,
+              structureId: destStructure.id,
+            },
+          ]
+        : undefined;
   const vertices = flexible
     ? launchVertices(
-        origin,
-        usingPath
-          ? action.stops
-          : destination === undefined
-            ? undefined
-            : [{ x: destination.position.x, y: destination.position.y, planetId: destination.id }],
+        {
+          position: originPosition,
+          ...(originStructure !== undefined
+            ? { structureId: originStructure.id }
+            : { id: originPlanet!.id }),
+        },
+        usingPath ? action.stops : destStop,
         map,
       )
     : [];
 
   if (flexible) {
     assertFuelPath(vertices, range);
-  } else if (destination !== undefined && !isInRange(origin.position, destination.position, range)) {
-    throw new Error(
-      `Destination planet ${action.toPlanetId} is out of range (max ${range} clicks)`,
-    );
+  } else if (
+    destPosition !== undefined &&
+    !isInRange(originPosition, destPosition, range)
+  ) {
+    throw new Error(`Destination is out of range (max ${range} clicks)`);
   }
 
   const turnsRemaining = flexible
     ? Math.max(1, Math.ceil(routeLength(vertices) / speed))
-    : computeTurnsInTransit(origin.position, destination!.position, speed);
+    : computeTurnsInTransit(originPosition, destPosition!, speed);
 
-  const updatedMap: GameMap = {
-    ...map,
-    planets: map.planets.map((planet) =>
-      planet.id === action.fromPlanetId
-        ? { ...planet, shipCount: planet.shipCount - action.shipCount }
-        : planet,
-    ),
-  };
+  let updatedMap = map;
+  let nextStructures = spaceStructures;
+  if (originPlanet !== undefined) {
+    updatedMap = {
+      ...map,
+      planets: map.planets.map((planet) =>
+        planet.id === action.fromPlanetId
+          ? {
+              ...planet,
+              shipCount: planet.shipCount - action.shipCount,
+              ...(builders > 0 || planet.builderCount !== undefined
+                ? { builderCount: Math.max(0, (planet.builderCount ?? 0) - builders) }
+                : {}),
+            }
+          : planet,
+      ),
+    };
+  } else if (originStructure !== undefined) {
+    nextStructures = updateSpaceStructure(spaceStructures, originStructure.id, (site) => {
+      const nextBuilders = Math.max(0, site.builderCount - builders);
+      const nextIdle = Math.min(site.idleBuilderCount ?? 0, nextBuilders);
+      return {
+        ...site,
+        shipCount: site.shipCount - action.shipCount,
+        builderCount: nextBuilders,
+        idleBuilderCount: nextIdle > 0 ? nextIdle : undefined,
+      };
+    });
+  }
 
+  const destinationId =
+    destPlanet?.id ?? destStructure?.id ?? action.toPlanetId;
   let fleet = createFleet(
     playerId,
     action.shipCount,
     action.fromPlanetId,
-    destination?.id ?? action.toPlanetId,
+    destinationId,
     turnsRemaining,
     turnNumber,
     fleetIndex,
     roundNumber,
+    builders,
   );
   if (flexible) {
     fleet = attachFlexibleCourse(fleet, vertices, 1, range, speed);
+  } else if (
+    destPosition !== undefined &&
+    (originStructure !== undefined || destStructure !== undefined)
+  ) {
+    // Classic interpolation only knows planets; structure trips need an explicit course.
+    const verts: RouteVertex[] = [
+      {
+        x: originPosition.x,
+        y: originPosition.y,
+        ...(originStructure !== undefined
+          ? { structureId: originStructure.id }
+          : { planetId: originPlanet!.id }),
+      },
+      {
+        x: destPosition.x,
+        y: destPosition.y,
+        ...(destStructure !== undefined
+          ? { structureId: destStructure.id }
+          : { planetId: destPlanet!.id }),
+      },
+    ];
+    fleet = {
+      ...fleet,
+      course: { vertices: verts, distanceTraveled: 0 },
+      orderRange: range,
+      orderSpeed: speed,
+      holding: false,
+    };
   }
 
-  return { map: updatedMap, fleets: [...fleets, fleet] };
+  return { map: updatedMap, fleets: [...fleets, fleet], spaceStructures: nextStructures };
 }
 
-function processHoldFleet(
+export function processStartSpaceBuild(
+  map: GameMap,
+  fleets: Fleet[],
+  players: Player[],
+  structures: SpaceStructure[],
+  action: Extract<PlayerAction, { type: 'START_SPACE_BUILD' }>,
+  playerId: string,
+  turnNumber: number,
+): { fleets: Fleet[]; players: Player[]; spaceStructures: SpaceStructure[] } {
+  const fleet = fleets.find((candidate) => candidate.id === action.fleetId);
+  if (fleet === undefined || fleet.ownerId !== playerId) {
+    throw new Error(`Fleet not found: ${action.fleetId}`);
+  }
+  if (fleet.holding !== true) {
+    throw new Error('Builders must be holding in space to start a build');
+  }
+  const builders = fleet.builderCount ?? 0;
+  if (builders < 1) {
+    throw new Error('At least one builder is required to start a build');
+  }
+  const cost = spaceStructureGoldCost(action.kind);
+  const player = players.find((candidate) => candidate.id === playerId);
+  if (player === undefined || player.gold < cost) {
+    throw new Error(`Insufficient gold to build a ${action.kind} (${cost} required)`);
+  }
+  const position = fleetMapPosition(fleet, map.planets);
+  if (position === null) {
+    throw new Error('Could not locate the fleet in space');
+  }
+  const structure = createSpaceStructure({
+    kind: action.kind,
+    position,
+    ownerId: playerId,
+    shipCount: fleet.shipCount,
+    builderCount: builders,
+    turnNumber,
+    index: structures.length,
+  });
+  return {
+    fleets: fleets.filter((candidate) => candidate.id !== fleet.id),
+    players: players.map((candidate) =>
+      candidate.id === playerId ? { ...candidate, gold: candidate.gold - cost } : candidate,
+    ),
+    spaceStructures: [...structures, structure],
+  };
+}
+
+export function processKeepSpaceStructure(
+  structures: SpaceStructure[],
+  action: Extract<PlayerAction, { type: 'KEEP_SPACE_STRUCTURE' }>,
+  playerId: string,
+): SpaceStructure[] {
+  const structure = findSpaceStructure(structures, action.structureId);
+  if (structure === undefined || structure.ownerId !== playerId) {
+    throw new Error(`Structure not found: ${action.structureId}`);
+  }
+  if (structure.awaitingCaptureChoice !== true) {
+    return structures;
+  }
+  return updateSpaceStructure(structures, action.structureId, (site) => ({
+    ...site,
+    awaitingCaptureChoice: undefined,
+  }));
+}
+
+export function processScrapSpaceStructure(
+  structures: SpaceStructure[],
+  fleets: Fleet[],
+  action: Extract<PlayerAction, { type: 'SCRAP_SPACE_STRUCTURE' }>,
+  playerId: string,
+  turnNumber: number,
+  roundNumber: number,
+  remnants?: StructureBattleRemnant[],
+): {
+  spaceStructures: SpaceStructure[];
+  fleets: Fleet[];
+  structureBattleRemnants?: StructureBattleRemnant[];
+} {
+  const structure = findSpaceStructure(structures, action.structureId);
+  if (structure === undefined || structure.ownerId !== playerId) {
+    throw new Error(`Structure not found: ${action.structureId}`);
+  }
+  const remaining = structures.filter((site) => site.id !== structure.id);
+  const existing = remnants?.find((item) => item.id === structure.id);
+  const previousOwnerId =
+    existing?.previousOwnerId ?? structure.capturedFromOwnerId ?? 'neutral';
+  let destroyedRemnant = createStructureBattleRemnant({
+    structure,
+    previousOwnerId,
+    victorId: playerId,
+    outcome: 'destroyed',
+    roundNumber,
+  });
+  if (destroyedRemnant === undefined && existing !== undefined) {
+    destroyedRemnant = {
+      ...existing,
+      outcome: 'destroyed',
+      workDone: structure.workDone,
+      workRequired: structure.workRequired,
+      complete: structure.complete,
+      victorId: playerId,
+      expiresAfterRound: Math.max(existing.expiresAfterRound, roundNumber),
+    };
+  }
+  const nextRemnants = upsertStructureBattleRemnant(remnants, destroyedRemnant);
+  if (structure.shipCount <= 0 && structure.builderCount <= 0) {
+    return {
+      spaceStructures: remaining,
+      fleets,
+      structureBattleRemnants: nextRemnants,
+    };
+  }
+  const fleet: Fleet = {
+    id: `fleet-${turnNumber}-scrap-${fleets.length}`,
+    ownerId: playerId,
+    shipCount: structure.shipCount,
+    ...(structure.builderCount > 0 ? { builderCount: structure.builderCount } : {}),
+    originPlanetId: '',
+    destinationPlanetId: '',
+    turnsRemaining: 1,
+    totalTurns: 1,
+    dispatchedInRound: turnNumber,
+    holding: true,
+    course: {
+      vertices: [{ x: structure.position.x, y: structure.position.y }],
+      distanceTraveled: 0,
+    },
+    fuelFraction: 1,
+  };
+  return {
+    spaceStructures: remaining,
+    fleets: [...fleets, fleet],
+    structureBattleRemnants: nextRemnants,
+  };
+}
+
+export function processHoldFleet(
   map: GameMap,
   fleets: Fleet[],
   action: Extract<PlayerAction, { type: 'HOLD_FLEET' }>,
@@ -490,7 +859,16 @@ function processHoldFleet(
         ...map,
         planets: map.planets.map((planet) =>
           planet.id === origin.id
-            ? { ...planet, shipCount: planet.shipCount + fleet.shipCount }
+            ? {
+                ...planet,
+                shipCount: planet.shipCount + fleet.shipCount,
+                ...(((planet.builderCount ?? 0) + (fleet.builderCount ?? 0) > 0 ||
+                  planet.builderCount !== undefined)
+                  ? {
+                      builderCount: (planet.builderCount ?? 0) + (fleet.builderCount ?? 0),
+                    }
+                  : {}),
+              }
             : planet,
         ),
       },
@@ -558,7 +936,7 @@ function processRedirectFleet(
 }
 
 /**
- * Peel some ships onto a new course. The remainder keeps its current
+ * Peel some ships/builders onto a new course. The remainder keeps its current
  * holding state or in-transit path unchanged.
  */
 function processSplitFleet(
@@ -574,12 +952,19 @@ function processSplitFleet(
     return { map, fleets };
   }
   const ships = Math.max(0, Math.floor(action.shipCount));
-  if (ships < 1) {
-    throw new Error('Split must send at least one ship');
+  const builders = Math.max(0, Math.floor(action.builderCount ?? 0));
+  if (ships < 1 && builders < 1) {
+    throw new Error('Split must send at least one fighter or builder');
   }
   if (ships > fleet.shipCount) {
     throw new Error(
       `Cannot split ${ships} ships from fleet; only ${fleet.shipCount} ships`,
+    );
+  }
+  const availableBuilders = fleet.builderCount ?? 0;
+  if (builders > availableBuilders) {
+    throw new Error(
+      `Cannot split ${builders} builders from fleet; only ${availableBuilders} builders`,
     );
   }
   const position = fleetMapPosition(fleet, map.planets);
@@ -606,11 +991,12 @@ function processSplitFleet(
     fleet.ownerId,
     ships,
     fleet.originPlanetId,
-    end?.planetId ?? '',
+    end?.planetId ?? end?.structureId ?? '',
     1,
     turnNumber,
     fleets.length,
     fleet.dispatchedInRound,
+    builders,
   );
   const peeled = attachFlexibleCourse(
     {
@@ -624,7 +1010,8 @@ function processSplitFleet(
     speed,
   );
   const remainingShips = fleet.shipCount - ships;
-  if (remainingShips < 1) {
+  const remainingBuilders = availableBuilders - builders;
+  if (remainingShips < 1 && remainingBuilders < 1) {
     return {
       map,
       fleets: [...fleets.filter((candidate) => candidate.id !== fleet.id), peeled],
@@ -634,6 +1021,11 @@ function processSplitFleet(
     ...fleet,
     shipCount: remainingShips,
   };
+  if (remainingBuilders > 0) {
+    remainder.builderCount = remainingBuilders;
+  } else {
+    delete remainder.builderCount;
+  }
   return {
     map,
     fleets: [
@@ -727,6 +1119,7 @@ export function collectScheduledQueueOrders(
     fromPlanetId: string;
     toPlanetId: string;
     shipCount: number;
+    builderCount?: number;
     stops?: RouteVertex[];
     holdFleetId?: string;
     redirectFleetId?: string;
@@ -735,6 +1128,7 @@ export function collectScheduledQueueOrders(
   fromPlanetId: string;
   toPlanetId: string;
   shipCount: number;
+  builderCount?: number;
   stops?: RouteVertex[];
 }> {
   const player = state.players.find((p) => p.id === playerId);
@@ -753,18 +1147,22 @@ export function collectScheduledQueueOrders(
       .map((order) => scheduledMovementId(order.fromPlanetId, order.toPlanetId, order.stops)),
   );
   const reservedByPlanet: Record<string, number> = {};
+  const reservedBuildersByPlanet: Record<string, number> = {};
   for (const order of existingQueued) {
     reservedByPlanet[order.fromPlanetId] =
       (reservedByPlanet[order.fromPlanetId] ?? 0) + order.shipCount;
+    reservedBuildersByPlanet[order.fromPlanetId] =
+      (reservedBuildersByPlanet[order.fromPlanetId] ?? 0) + (order.builderCount ?? 0);
   }
 
   const orders: Array<{
     fromPlanetId: string;
     toPlanetId: string;
     shipCount: number;
+    builderCount?: number;
     stops?: RouteVertex[];
   }> = [];
-  const flexible = flexibleMovementEnabled(state.flexibleMovement);
+  const flexible = flexibleMovementEnabled(state.flexibleMovement, state.gameType);
   for (const movement of movements) {
     const pair = scheduledMovementId(movement.fromPlanetId, movement.toPlanetId, movement.stops);
     if (occupied.has(pair)) {
@@ -789,7 +1187,11 @@ export function collectScheduledQueueOrders(
     }
     const available = origin.shipCount - (reservedByPlanet[origin.id] ?? 0);
     const shipCount = resolveScheduledShipCount(movement.amount, available);
-    if (shipCount < 1) {
+    const builders =
+      movement.amount === 'all'
+        ? Math.max(0, (origin.builderCount ?? 0) - (reservedBuildersByPlanet[origin.id] ?? 0))
+        : 0;
+    if (shipCount < 1 && builders < 1) {
       continue;
     }
     const last = stops?.[stops.length - 1];
@@ -797,10 +1199,12 @@ export function collectScheduledQueueOrders(
       fromPlanetId: movement.fromPlanetId,
       toPlanetId: last?.planetId ?? movement.toPlanetId,
       shipCount,
+      ...(builders > 0 ? { builderCount: builders } : {}),
       ...(stops !== undefined && stops.length > 0 ? { stops } : {}),
     });
     occupied.add(pair);
     reservedByPlanet[origin.id] = (reservedByPlanet[origin.id] ?? 0) + shipCount;
+    reservedBuildersByPlanet[origin.id] = (reservedBuildersByPlanet[origin.id] ?? 0) + builders;
   }
   return orders;
 }
@@ -826,7 +1230,8 @@ function dispatchScheduledFleet(
   }
 
   const shipCount = resolveScheduledShipCount(movement.amount, origin.shipCount);
-  if (shipCount < 1) {
+  const builders = movement.amount === 'all' ? Math.max(0, origin.builderCount ?? 0) : 0;
+  if (shipCount < 1 && builders < 1) {
     return { map, fleets };
   }
 
@@ -858,7 +1263,13 @@ function dispatchScheduledFleet(
     ...map,
     planets: map.planets.map((planet) =>
       planet.id === movement.fromPlanetId
-        ? { ...planet, shipCount: planet.shipCount - shipCount }
+        ? {
+            ...planet,
+            shipCount: planet.shipCount - shipCount,
+            ...(builders > 0 || planet.builderCount !== undefined
+              ? { builderCount: Math.max(0, (planet.builderCount ?? 0) - builders) }
+              : {}),
+          }
         : planet,
     ),
   };
@@ -871,6 +1282,7 @@ function dispatchScheduledFleet(
     turnNumber,
     fleetIndex,
     roundNumber,
+    builders,
   );
   if (flexible) {
     fleet = attachFlexibleCourse(fleet, vertices, 1, range, speed);
@@ -988,6 +1400,37 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
   let map = cloneMap(state.map);
   let fleets: Fleet[] = state.fleets.map((f) => ({ ...f }));
   let players: Player[] = state.players.map((p) => ({ ...p }));
+  let spaceStructures: SpaceStructure[] = (state.spaceStructures ?? []).map((site) => ({
+    ...site,
+  }));
+  let structureBattleRemnants: StructureBattleRemnant[] | undefined = (
+    state.structureBattleRemnants ?? []
+  ).map((item) => ({ ...item }));
+  if (structureBattleRemnants.length === 0) {
+    structureBattleRemnants = undefined;
+  }
+  // Remnants created during a round-wrap resolve are stamped with the ending
+  // round, then that round increments before prune — track them so they still
+  // survive into the next round for both players' turns.
+  const remnantsMintedThisResolve = new Set<string>();
+  const mintRemnant = (remnant: StructureBattleRemnant | undefined) => {
+    if (remnant === undefined) {
+      return;
+    }
+    remnantsMintedThisResolve.add(remnant.id);
+    structureBattleRemnants = upsertStructureBattleRemnant(
+      structureBattleRemnants,
+      remnant,
+    );
+  };
+
+  // Fold fleets that finished on a structure without being marked arrived
+  // (older clients treated structure ends as open-space holds).
+  {
+    const absorbed = absorbHoldingFleetsAtStructures(fleets, spaceStructures);
+    fleets = absorbed.fleets;
+    spaceStructures = absorbed.spaceStructures;
+  }
 
   // Pre-compute whether this turn is a round-wrap so production can run
   // before any step-2 early-arrival combat — guarding against the case where
@@ -1003,6 +1446,7 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
       players,
       state.roundNumber,
       events,
+      state.gameType,
     );
     map = productionMap;
     players = productionPlayers;
@@ -1025,20 +1469,27 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
     }
   }
 
-  const early = applyArrivalsAtDestinations(
-    groupArrivalsByDestination(eligibleArrivals, map),
-    map,
-    players,
-    stillInTransit,
-    state.seed,
-    state.roundNumber,
-    events,
-    combatRngCounter,
-  );
-  map = early.map;
-  players = early.players;
-  fleets = early.fleets;
-  combatRngCounter = early.combatRngCounter;
+  {
+    const early = applyArrivalsAtDestinations(
+      groupArrivalsByDestination(eligibleArrivals, map, spaceStructures),
+      map,
+      players,
+      stillInTransit,
+      spaceStructures,
+      state.seed,
+      state.roundNumber,
+      events,
+      combatRngCounter,
+    );
+    map = early.map;
+    players = early.players;
+    fleets = early.fleets;
+    spaceStructures = early.spaceStructures;
+    combatRngCounter = early.combatRngCounter;
+    for (const remnant of early.battleRemnants) {
+      mintRemnant(remnant);
+    }
+  }
   let scheduledMovements = pruneScheduledMovements(
     state.scheduledMovements ?? [],
     map,
@@ -1055,6 +1506,38 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
     players = result.players;
   }
 
+  for (const action of input.actions) {
+    if (action.type === 'KEEP_SPACE_STRUCTURE') {
+      spaceStructures = processKeepSpaceStructure(spaceStructures, action, input.playerId);
+    } else if (action.type === 'SCRAP_SPACE_STRUCTURE') {
+      const scraped = processScrapSpaceStructure(
+        spaceStructures,
+        fleets,
+        action,
+        input.playerId,
+        state.turnNumber,
+        state.roundNumber,
+        structureBattleRemnants,
+      );
+      spaceStructures = scraped.spaceStructures;
+      fleets = scraped.fleets;
+      structureBattleRemnants = scraped.structureBattleRemnants;
+    } else if (action.type === 'START_SPACE_BUILD') {
+      const started = processStartSpaceBuild(
+        map,
+        fleets,
+        players,
+        spaceStructures,
+        action,
+        input.playerId,
+        state.turnNumber,
+      );
+      fleets = started.fleets;
+      players = started.players;
+      spaceStructures = started.spaceStructures;
+    }
+  }
+
   // Process production slider adjustments.
   const sliderActions = input.actions.filter(
     (action): action is Extract<PlayerAction, { type: 'SET_PRODUCTION_SLIDER' }> =>
@@ -1064,10 +1547,9 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
     map = processSetProductionSlider(map, action, input.playerId);
   }
 
-  const flexible = flexibleMovementEnabled(state.flexibleMovement);
+  const flexible = flexibleMovementEnabled(state.flexibleMovement, state.gameType);
   if (flexible) {
-    // Splits run before hold/redirect so a remainder can still hold or redirect
-    // in the same turn after peels leave.
+    // Peels run before hold/redirect so remainder orders only affect what's left.
     for (const action of input.actions) {
       if (action.type === 'SPLIT_FLEET') {
         const split = processSplitFleet(
@@ -1109,10 +1591,12 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
       state.turnNumber,
       state.roundNumber,
       index,
-      flexibleMovementEnabled(state.flexibleMovement),
+      flexibleMovementEnabled(state.flexibleMovement, state.gameType),
+      spaceStructures,
     );
     map = result.map;
     fleets = result.fleets;
+    spaceStructures = result.spaceStructures;
   });
 
   players = players.map((player) => {
@@ -1156,17 +1640,39 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
         players,
         state.roundNumber,
         events,
+        state.gameType,
       );
       map = productionMap;
       players = productionPlayers;
     }
 
-    const { inTransit, arrived } = advanceFleets(fleets);
+    const { inTransit, arrived, movements } = advanceFleets(fleets, map.planets);
+    const turretRng = mulberry32(
+      hashSeed(state.seed + state.roundNumber * 10000 + combatRngCounter * 100 + 7),
+    );
+    combatRngCounter += 1;
+    const intercepted = applyTurretInterceptions({
+      inTransit,
+      arrived,
+      movements,
+      structures: spaceStructures,
+      players,
+      roundNumber: state.roundNumber,
+      turnNumber: state.turnNumber,
+      events,
+      rng: turretRng,
+    });
+    fleets = [...intercepted.inTransit, ...intercepted.survivorFleets];
+    spaceStructures = intercepted.spaceStructures;
+    for (const remnant of intercepted.battleRemnants) {
+      mintRemnant(remnant);
+    }
     const late = applyArrivalsAtDestinations(
-      groupArrivalsByDestination(arrived, map),
+      groupArrivalsByDestination(intercepted.arrived, map, spaceStructures),
       map,
       players,
-      inTransit,
+      fleets,
+      spaceStructures,
       state.seed,
       state.roundNumber,
       events,
@@ -1175,13 +1681,35 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
     map = late.map;
     players = late.players;
     fleets = late.fleets;
+    spaceStructures = late.spaceStructures;
     combatRngCounter = late.combatRngCounter;
+    for (const remnant of late.battleRemnants) {
+      mintRemnant(remnant);
+    }
+    spaceStructures = advanceSpaceStructureWork(spaceStructures);
     scheduledMovements = pruneScheduledMovements(scheduledMovements, map, players);
   }
 
   let roundNumber = state.roundNumber;
   if (isRoundWrap) {
     roundNumber += 1;
+    // Combat ghosts minted on this wrap used the pre-increment round as expiry.
+    // Stretch them through the new round so each player still gets a turn to
+    // see/click the X’d site (same window as mid-round scrap ghosts).
+    if (structureBattleRemnants !== undefined && remnantsMintedThisResolve.size > 0) {
+      structureBattleRemnants = structureBattleRemnants.map((item) =>
+        remnantsMintedThisResolve.has(item.id)
+          ? {
+              ...item,
+              expiresAfterRound: Math.max(item.expiresAfterRound, roundNumber),
+            }
+          : item,
+      );
+    }
+    structureBattleRemnants = pruneStructureBattleRemnants(
+      structureBattleRemnants,
+      roundNumber,
+    );
   }
 
   scheduledMovements = pruneScheduledMovements(scheduledMovements, map, players);
@@ -1200,7 +1728,7 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
         players,
         nextTurnNumber,
         roundNumber,
-        flexibleMovementEnabled(state.flexibleMovement),
+        flexibleMovementEnabled(state.flexibleMovement, state.gameType),
       );
       map = applied.map;
       fleets = applied.fleets;
@@ -1226,6 +1754,7 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
       winnerId,
       aiStates,
       scheduledMovements,
+      spaceStructures,
     };
     aiStates = {
       ...aiStates,
@@ -1249,6 +1778,8 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
     winnerId,
     aiStates,
     scheduledMovements,
+    spaceStructures: spaceStructures.length > 0 ? spaceStructures : undefined,
+    structureBattleRemnants,
     events,
   };
 }

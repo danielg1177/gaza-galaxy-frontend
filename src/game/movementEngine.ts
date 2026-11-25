@@ -44,11 +44,13 @@ export function createFleet(
   turnNumber: number,
   fleetIndex: number,
   dispatchedInRound: number,
+  builderCount = 0,
 ): Fleet {
   return {
     id: `fleet-${turnNumber}-${fleetIndex}`,
     ownerId,
     shipCount,
+    ...(builderCount > 0 ? { builderCount } : {}),
     originPlanetId,
     destinationPlanetId,
     turnsRemaining,
@@ -164,14 +166,16 @@ function advanceCourseFleet(fleet: Fleet): { fleet: Fleet; arrived: boolean } {
   const left = total - distanceTraveled;
   if (left <= 1e-6) {
     const end = course.vertices[course.vertices.length - 1];
+    const destinationId = end?.planetId ?? end?.structureId ?? '';
     const finished: Fleet = {
       ...fleet,
       course: { ...nextCourse, distanceTraveled: total },
       fuelFraction,
-      destinationPlanetId: end?.planetId ?? '',
+      destinationPlanetId: destinationId,
       turnsRemaining: 0,
     };
-    if (end?.planetId !== undefined) {
+    // Planet or space-structure destinations count as arrivals; open space holds.
+    if (end?.planetId !== undefined || end?.structureId !== undefined) {
       return { fleet: finished, arrived: true };
     }
     return {
@@ -214,19 +218,46 @@ function mergeHoldingFleets(fleets: Fleet[]): Fleet[] {
       continue;
     }
     const match = merged[matchIndex];
-    merged[matchIndex] = { ...match, shipCount: match.shipCount + fleet.shipCount };
+    const builders = (match.builderCount ?? 0) + (fleet.builderCount ?? 0);
+    merged[matchIndex] = {
+      ...match,
+      shipCount: match.shipCount + fleet.shipCount,
+      ...(builders > 0 ? { builderCount: builders } : {}),
+    };
   }
   return merged;
 }
 
-export function advanceFleets(fleets: Fleet[]): { inTransit: Fleet[]; arrived: Fleet[] } {
+/** One fleet's map segment during a single round advance (for turret interception). */
+export interface FleetMovement {
+  fleetId: string;
+  ownerId: string;
+  from: Position;
+  to: Position;
+}
+
+export function advanceFleets(
+  fleets: Fleet[],
+  planets: Planet[] = [],
+): { inTransit: Fleet[]; arrived: Fleet[]; movements: FleetMovement[] } {
   const inTransit: Fleet[] = [];
   const arrived: Fleet[] = [];
+  const movements: FleetMovement[] = [];
 
   for (const fleet of fleets) {
+    const from = fleetMapPosition(fleet, planets);
     if (fleet.course !== undefined) {
       // Routed fleets spend speed along the path. A space stop stays in transit.
       const moved = advanceCourseFleet(fleet);
+      const to = fleetMapPosition(moved.fleet, planets);
+      if (from !== null && to !== null) {
+        movements.push({
+          fleetId: fleet.id,
+          ownerId: fleet.ownerId,
+          from,
+          to,
+        });
+      }
       if (moved.arrived) {
         arrived.push(moved.fleet);
       } else {
@@ -237,12 +268,25 @@ export function advanceFleets(fleets: Fleet[]): { inTransit: Fleet[]; arrived: F
     // Transit advances in round-sized ticks (triggered by turnEngine on round wrap).
     // Arrived fleets are resolved immediately by turnEngine after this call.
     const turnsRemaining = fleet.turnsRemaining - 1;
+    const nextFleet =
+      turnsRemaining <= 0
+        ? { ...fleet, turnsRemaining: 0 }
+        : { ...fleet, turnsRemaining };
+    const to = fleetMapPosition(nextFleet, planets);
+    if (from !== null && to !== null) {
+      movements.push({
+        fleetId: fleet.id,
+        ownerId: fleet.ownerId,
+        from,
+        to,
+      });
+    }
     if (turnsRemaining <= 0) {
-      arrived.push({ ...fleet, turnsRemaining: 0 });
+      arrived.push(nextFleet);
     } else {
-      inTransit.push({ ...fleet, turnsRemaining });
+      inTransit.push(nextFleet);
     }
   }
 
-  return { inTransit: mergeHoldingFleets(inTransit), arrived };
+  return { inTransit: mergeHoldingFleets(inTransit), arrived, movements };
 }

@@ -83,8 +83,8 @@ export function classifyPlanetSight(
 }
 
 /**
- * Planets the viewer fought and lost this turn. Those stay fog-scouted until
- * their battle archive clears on a later turn.
+ * Sites (planets or space structures) the viewer fought and lost this turn.
+ * Those stay fog-scouted until their battle archive clears on a later turn.
  */
 export function collectBattleLossRevealIds(
   events: TurnEvent[],
@@ -97,7 +97,7 @@ export function collectBattleLossRevealIds(
     return new Set();
   }
   const ids = new Set<string>();
-  const addPlanet = (planetId: string | undefined, planetName: string | undefined) => {
+  const addSite = (planetId: string | undefined, planetName: string | undefined) => {
     if (planetId !== undefined && planetId.length > 0) {
       ids.add(planetId);
       return;
@@ -108,6 +108,12 @@ export function collectBattleLossRevealIds(
     const match = state.map.planets.find((planet) => planet.name === planetName);
     if (match !== undefined) {
       ids.add(match.id);
+    }
+    for (const site of state.spaceStructures ?? []) {
+      // Structure combat events reuse planetId/planetName as the site id/label.
+      if (site.id === planetName) {
+        ids.add(site.id);
+      }
     }
   };
 
@@ -120,7 +126,7 @@ export function collectBattleLossRevealIds(
       }
       const lost = isAttacker ? !event.attackerWon : event.attackerWon;
       if (lost) {
-        addPlanet(event.planetId, event.planetName);
+        addSite(event.planetId, event.planetName);
       }
       continue;
     }
@@ -129,7 +135,19 @@ export function collectBattleLossRevealIds(
         (entry) => entry.ownerId === viewingPlayerId || entry.name === viewer.name,
       );
       if (participant !== undefined && participant.survived !== true) {
-        addPlanet(event.planetId, event.planetName);
+        addSite(event.planetId, event.planetName);
+      }
+      continue;
+    }
+    if (event.kind === 'turret_defense') {
+      if (event.victimName === viewer.name) {
+        const victimLost = event.overflowCombat ? !event.attackerWonOverflow : true;
+        if (victimLost) {
+          addSite(event.planetId, event.planetName);
+        }
+      }
+      if (event.ownerName === viewer.name && event.turretDestroyed) {
+        addSite(event.planetId, event.planetName);
       }
     }
   }
@@ -180,11 +198,19 @@ export function concealSameRoundDepartures(state: GameState, viewingPlayerId: st
   }
 
   const departedByOrigin = new Map<string, number>();
+  const departedBuildersByOrigin = new Map<string, number>();
   for (const fleet of hidden) {
     departedByOrigin.set(
       fleet.originPlanetId,
       (departedByOrigin.get(fleet.originPlanetId) ?? 0) + fleet.shipCount,
     );
+    const builders = fleet.builderCount ?? 0;
+    if (builders > 0) {
+      departedBuildersByOrigin.set(
+        fleet.originPlanetId,
+        (departedBuildersByOrigin.get(fleet.originPlanetId) ?? 0) + builders,
+      );
+    }
   }
   const hiddenIds = new Set(hidden.map((fleet) => fleet.id));
 
@@ -193,11 +219,18 @@ export function concealSameRoundDepartures(state: GameState, viewingPlayerId: st
     map: {
       ...state.map,
       planets: state.map.planets.map((planet) => {
-        const departed = departedByOrigin.get(planet.id);
-        if (departed === undefined || planet.owner === viewingPlayerId) {
+        const departed = departedByOrigin.get(planet.id) ?? 0;
+        const departedBuilders = departedBuildersByOrigin.get(planet.id) ?? 0;
+        if ((departed === 0 && departedBuilders === 0) || planet.owner === viewingPlayerId) {
           return planet;
         }
-        return { ...planet, shipCount: planet.shipCount + departed };
+        return {
+          ...planet,
+          shipCount: planet.shipCount + departed,
+          ...(departedBuilders > 0 || planet.builderCount !== undefined
+            ? { builderCount: (planet.builderCount ?? 0) + departedBuilders }
+            : {}),
+        };
       }),
     },
     fleets: state.fleets.filter((fleet) => !hiddenIds.has(fleet.id)),
@@ -229,14 +262,15 @@ function concealEconomy(planet: Planet): Planet {
     troopAccumulator: 0,
     productionSlider: 0.5,
     isHomePlanet: false,
+    buildPlan: undefined,
   };
 }
 
 /**
  * Client-side view of a match for one player.
  * Does not mutate `state`. Authoritative saves must keep using the unfiltered game.
- * `battleLossRevealIds` are planet ids the viewer lost a fight on this turn;
- * those stay scouted even outside normal fog range.
+ * `battleLossRevealIds` are planet/structure ids the viewer lost a fight on this turn;
+ * those stay scouted (class, owner, troops) even outside normal fog range.
  */
 export function applyVisibility(
   state: GameState,
@@ -257,6 +291,8 @@ export function applyVisibility(
           return {
             ...withoutOutputMultiplier(planet),
             shipCount: 0,
+            builderCount: 0,
+            buildPlan: undefined,
             buildings: [],
             troopAccumulator: 0,
             productionSlider: 0.5,
@@ -271,8 +307,8 @@ export function applyVisibility(
   const concealed = concealSameRoundDepartures(state, viewingPlayerId);
   const inSight = (position: Position) =>
     positionInFogSight(concealed, viewingPlayerId, position);
-  const revealed = (planetId: string, position: Position) =>
-    battleLossRevealIds.has(planetId) || inSight(position);
+  const revealed = (siteId: string, position: Position) =>
+    battleLossRevealIds.has(siteId) || inSight(position);
 
   return {
     ...concealed,
@@ -288,6 +324,7 @@ export function applyVisibility(
             fogSight: 'hidden',
             owner: 'neutral',
             shipCount: 0,
+            builderCount: 0,
           };
         }
         return {
@@ -303,6 +340,16 @@ export function applyVisibility(
       const position = fleetClickPosition(fleet, concealed.map.planets);
       return position !== null && inSight(position);
     }),
+    ...(concealed.spaceStructures !== undefined
+      ? {
+          spaceStructures: concealed.spaceStructures.filter((site) => {
+            if (site.ownerId === viewingPlayerId) {
+              return true;
+            }
+            return revealed(site.id, site.position);
+          }),
+        }
+      : {}),
     scheduledMovements,
   };
 }

@@ -9,6 +9,38 @@ export interface ResolveArrivalResult {
 export interface MultiwayCombatant {
   ownerId: OwnerId;
   ships: number;
+  /** Builders traveling with these fighters. They live only if `ships` is still above zero. */
+  builders?: number;
+}
+
+/** A new owner keeps the buildings and loses the previous garrison's units and build orders. */
+function takenPlanet(planet: Planet, owner: OwnerId, shipCount: number): Planet {
+  const next: Planet = {
+    ...planet,
+    owner,
+    shipCount,
+    troopAccumulator: 0,
+  };
+  if (next.builderCount !== undefined) {
+    next.builderCount = 0;
+  }
+  delete next.buildPlan;
+  return next;
+}
+
+function builderField(planet: Planet, builderCount: number): { builderCount?: number } {
+  if (builderCount > 0 || planet.builderCount !== undefined) {
+    return { builderCount };
+  }
+  return {};
+}
+
+/** Fighters still standing keep the builders that arrived with them. */
+function landBuilders(planet: Planet, builderCount: number): Planet {
+  if (builderCount > 0) {
+    return { ...planet, builderCount };
+  }
+  return planet;
 }
 
 function updatePlanet(
@@ -42,7 +74,7 @@ export function forfeitEliminatedPlayerPlanets(
     ...map,
     planets: map.planets.map((planet) => {
       if (planet.owner === eliminatedPlayerId) {
-        return { ...planet, owner: 'neutral', shipCount: 0 };
+        return takenPlanet(planet, 'neutral', 0);
       }
       return planet;
     }),
@@ -97,6 +129,7 @@ export function resolveArrival(
       map: updatePlanet(map, destination.id, (planet) => ({
         ...planet,
         shipCount: planet.shipCount + fleet.shipCount,
+        ...builderField(planet, (planet.builderCount ?? 0) + (fleet.builderCount ?? 0)),
       })),
     };
   }
@@ -111,12 +144,9 @@ export function resolveArrival(
       roundNumber,
     });
     return {
-      map: updatePlanet(map, destination.id, (planet) => ({
-        ...planet,
-        owner: fleet.ownerId,
-        shipCount: fleet.shipCount,
-        troopAccumulator: 0,
-      })),
+      map: updatePlanet(map, destination.id, (planet) =>
+        landBuilders(takenPlanet(planet, fleet.ownerId, fleet.shipCount), fleet.builderCount ?? 0),
+      ),
     };
   }
 
@@ -164,12 +194,9 @@ export function resolveArrival(
   });
 
   if (attackerWon) {
-    let capturedMap = updatePlanet(map, destination.id, (planet) => ({
-      ...planet,
-      owner: fleet.ownerId,
-      shipCount: remainingShips,
-      troopAccumulator: 0,
-    }));
+    let capturedMap = updatePlanet(map, destination.id, (planet) =>
+      landBuilders(takenPlanet(planet, fleet.ownerId, remainingShips), fleet.builderCount ?? 0),
+    );
 
     if (
       isHomePlanetConquest &&
@@ -187,6 +214,7 @@ export function resolveArrival(
     map: updatePlanet(map, destination.id, (planet) => ({
       ...planet,
       shipCount: remainingShips,
+      ...builderField(planet, remainingShips > 0 ? (planet.builderCount ?? 0) : 0),
     })),
   };
 }
@@ -240,7 +268,15 @@ export function resolveMultiwayCombat(
     }
   }
 
-  const winner = troops.find((t) => t.ships > 0)!;
+  const winner = troops.find((t) => t.ships > 0);
+  if (winner === undefined) {
+    const cleared = updatePlanet(map, destination.id, (planet) => ({
+      ...planet,
+      shipCount: 0,
+      ...builderField(planet, 0),
+    }));
+    return { map: cleared };
+  }
   participantSnapshots.find((p) => p.ownerId === winner.ownerId)!.survived = true;
 
   const previousOwnerPlayer = players?.find((p) => p.id === previousOwner);
@@ -261,11 +297,16 @@ export function resolveMultiwayCombat(
     ...(isHomePlanetConquest ? { isHomePlanetConquest: true } : {}),
   });
 
+  const winnerBuilders = combatants.find((combatant) => combatant.ownerId === winner.ownerId)?.builders ?? 0;
   const updatedMap = updatePlanet(map, destination.id, (planet) => {
     if (winner.ownerId === previousOwner) {
-      return { ...planet, shipCount: winner.ships };
+      return {
+        ...planet,
+        shipCount: winner.ships,
+        ...builderField(planet, winnerBuilders),
+      };
     }
-    return { ...planet, owner: winner.ownerId, shipCount: winner.ships, troopAccumulator: 0 };
+    return landBuilders(takenPlanet(planet, winner.ownerId, winner.ships), winnerBuilders);
   });
 
   if (

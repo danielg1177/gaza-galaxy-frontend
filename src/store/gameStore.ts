@@ -4,9 +4,11 @@ import {
   updateAiObservation,
   type AiDifficulty,
 } from '../game/aiEngine';
+import { generateDebugSplitMapGame } from '../game/debugSplitMap';
 import { assignOutputMultipliers } from '../game/planetMultipliers';
 import {
   STARTING_GOLD,
+  normalizeBuildPlan,
   scaledBuildingCost,
 } from '../game/productionEngine';
 import { generateMap } from '../game/mapGenerator';
@@ -17,28 +19,38 @@ import {
   advanceToNextNonEliminatedPlayer,
   scheduledMovementId,
   collectScheduledQueueOrders,
+  processStartSpaceBuild,
+  processKeepSpaceStructure,
+  processScrapSpaceStructure,
+  processHoldFleet,
   type PlayerAction,
   type ResolveTurnResult,
   type TurnInput,
 } from '../game/turnEngine';
+import { absorbHoldingFleetsAtStructures } from '../game/spaceStructureEngine';
 import { DEFAULT_PLAYER_NAME } from '../constants/app';
 import { isAiControlled, needsForfeitPrompt, enqueueCommanderStatusNotice, nextCommanderStatusNoticeFor, acknowledgeCommanderStatusNotice } from '../game/playerControl';
-import type {
-  AiPlayerState,
-  BuildingType,
-  GalaxyShape,
-  GameMap,
-  GameState,
-  MapSize,
-  Planet,
-  FlexibleMovementMode,
-  PlanetMultiplierMode,
-  PlayMode,
-  Player,
-  RouteVertex,
-  ScheduledMovement,
-  TurnEvent,
-  VisibilityMode,
+import {
+  isTotalAnnihilation,
+  normalizeGameType,
+  type AiPlayerState,
+  type BuildingType,
+  type GalaxyShape,
+  type GameMap,
+  type GameState,
+  type MapSize,
+  type Planet,
+  type FlexibleMovementMode,
+  type GameType,
+  type PlanetBuildPlan,
+  type PlanetMultiplierMode,
+  type SpaceStructureKind,
+  type PlayMode,
+  type Player,
+  type RouteVertex,
+  type ScheduledMovement,
+  type TurnEvent,
+  type VisibilityMode,
 } from '../game/types';
 import { applyVisibility, collectBattleLossRevealIds } from '../game/visibility';
 import { useMemo } from 'react';
@@ -88,6 +100,8 @@ export interface GameConfig {
   planetMultipliers?: PlanetMultiplierMode;
   /** Absent on older games, which fly straight from planet to planet. */
   flexibleMovement?: FlexibleMovementMode;
+  /** Absent on older games, which use the classic rules. */
+  gameType?: GameType;
   playMode: PlayMode;
 }
 
@@ -128,13 +142,15 @@ export interface PendingFleet {
   fromPlanetId: string;
   toPlanetId: string;
   shipCount: number;
+  /** Builders traveling with this fleet. Total Annihilation only. Absent means none. */
+  builderCount?: number;
   /** Path after the origin planet. Absent for a straight flight. */
   stops?: RouteVertex[];
   /** Stop this in-flight fleet where it is. */
   holdFleetId?: string;
   /** Replace the rest of this fleet's path. */
   redirectFleetId?: string;
-  /** Peel this many ships from an existing fleet onto a new course. */
+  /** Peel some ships from this fleet onto a new path; remainder keeps course/hold. */
   splitFleetId?: string;
 }
 
@@ -154,6 +170,9 @@ function pendingOrderToAction(order: PendingFleet): PlayerAction {
       type: 'SPLIT_FLEET',
       fleetId: order.splitFleetId,
       shipCount: order.shipCount,
+      ...(order.builderCount !== undefined && order.builderCount > 0
+        ? { builderCount: order.builderCount }
+        : {}),
       stops: order.stops ?? [],
     };
   }
@@ -162,6 +181,9 @@ function pendingOrderToAction(order: PendingFleet): PlayerAction {
     fromPlanetId: order.fromPlanetId,
     toPlanetId: order.toPlanetId,
     shipCount: order.shipCount,
+    ...(order.builderCount !== undefined && order.builderCount > 0
+      ? { builderCount: order.builderCount }
+      : {}),
     ...(order.stops !== undefined && order.stops.length > 0 ? { stops: order.stops } : {}),
   };
 }
@@ -214,6 +236,8 @@ export interface GameStore {
   cannotSendGameMessagesReason: string | null;
   notificationBadgeCount: number;
   startNewGame: (config: GameConfig) => void;
+  /** Local-only: two-human pass-and-play split-map sandbox. */
+  startDebugSplitMapGame: (player1Name?: string, player2Name?: string) => void;
   loadGame: (id: string) => void;
   loadAsyncGame: (detail: ApiGameDetail) => void;
   deleteGame: (id: string) => void;
@@ -223,11 +247,12 @@ export interface GameStore {
   confirmPendingFleet: () => void;
   queueOrder: (order: PendingFleet) => void;
   cancelQueuedOrder: (index: number) => void;
-  updateQueuedOrder: (index: number, shipCount: number) => void;
+  updateQueuedOrder: (index: number, shipCount: number, builderCount?: number) => void;
   queueBuildOrder: (planetId: string, buildingType: BuildingType) => QueueBuildOrderResult;
   cancelBuildOrder: (planetId: string, buildingIndex: number) => void;
   demolishBuilding: (planetId: string, buildingIndex: number) => void;
   setProductionSlider: (planetId: string, value: number) => void;
+  setPlanetBuildPlan: (planetId: string, plan: PlanetBuildPlan) => void;
   setProductionSliders: (planetIds: string[], value: number) => void;
   upsertScheduledMovement: (
     fromPlanetId: string,
@@ -239,6 +264,14 @@ export interface GameStore {
   cancelScheduledMovement: (id: string) => void;
   cancelScheduledMovementsFromPlanets: (fromPlanetIds: string[]) => void;
   seedQueuedOrdersFromSchedules: () => void;
+  /** Stop a fleet in space immediately (mid-turn). */
+  holdFleet: (fleetId: string) => void;
+  /** Fold holding fleets parked on friendly build sites into the site garrison. */
+  absorbHoldingFleetsAtStructures: () => void;
+  /** Returns an error message, or null on success. */
+  startSpaceBuild: (fleetId: string, kind: SpaceStructureKind) => string | null;
+  keepSpaceStructure: (structureId: string) => void;
+  scrapSpaceStructure: (structureId: string) => void;
   endTurn: () => void;
   advanceStagedAiTurn: () => void;
   forfeitCurrentPlayer: () => Promise<void>;
@@ -1103,6 +1136,7 @@ export function generateInitialGameState(config: GameConfig, seed: number): Game
     aiNameRng,
   );
   const initialAiStates: Record<string, AiPlayerState> = {};
+  const gameType = normalizeGameType(config.gameType);
   const baseState: GameState = {
     map: playMap,
     players,
@@ -1112,9 +1146,11 @@ export function generateInitialGameState(config: GameConfig, seed: number): Game
     currentPlayerId: players[0].id,
     seed,
     playMode: config.playMode,
-    visibility: config.visibility === 'fog' ? 'fog' : 'classic',
+    visibility: isTotalAnnihilation(gameType) || config.visibility === 'fog' ? 'fog' : 'classic',
     planetMultipliers,
-    flexibleMovement: config.flexibleMovement === 'on' ? 'on' : 'off',
+    flexibleMovement:
+      isTotalAnnihilation(gameType) || config.flexibleMovement === 'on' ? 'on' : 'off',
+    gameType,
     status: 'active',
     winnerId: null,
     scheduledMovements: [],
@@ -1146,6 +1182,16 @@ function buildPlayerReports(
             ? event.attackerName === player.name || event.defenderName === player.name
             : event.participants.some((p) => p.name === player.name);
         if (involved) {
+          (archive[player.id] ??= []).push(event);
+          (report[player.id] ??= []).push(event);
+        }
+      }
+      continue;
+    }
+    if (event.kind === 'turret_defense') {
+      for (const player of players) {
+        if (player.isAI) continue;
+        if (event.ownerName === player.name || event.victimName === player.name) {
           (archive[player.id] ??= []).push(event);
           (report[player.id] ??= []).push(event);
         }
@@ -1218,6 +1264,42 @@ export const useGameStore = create<GameStore>()(
       config.gameName?.trim() ||
       `${config.playerName.trim() || DEFAULT_PLAYER_NAME}'s Campaign`;
     const record: GameRecord = { id, name, state, config };
+    set({
+      games: [...get().games, record],
+      activeGameId: id,
+      selectedPlanetId: null,
+      pendingFleet: null,
+      queuedOrders: [],
+      showingLockScreen: false,
+      turnReport: [],
+      playerBattleArchiveByPlayerId: {},
+      playerTurnReportByPlayerId: {},
+      eliminatedPlayerPendingKnockout: false,
+      pendingFarewellPlayerIds: [],
+      isResolvingAiTurns: false,
+      isSubmittingTurn: false,
+      shouldReturnHome: false,
+      isViewingFinishedGame: false,
+      showingAiObserver: false,
+      pendingAiTurnInput: null,
+      pendingAiPlayerId: null,
+    });
+  },
+
+  startDebugSplitMapGame: (player1Name, player2Name) => {
+    const seed = Date.now();
+    const { state, config } = generateDebugSplitMapGame(
+      player1Name?.trim() || DEFAULT_PLAYER_NAME,
+      player2Name?.trim() || 'Player 2',
+      seed,
+    );
+    const id = seed.toString();
+    const record: GameRecord = {
+      id,
+      name: config.gameName ?? 'Split Map Sandbox',
+      state,
+      config,
+    };
     set({
       games: [...get().games, record],
       activeGameId: id,
@@ -1334,7 +1416,12 @@ export const useGameStore = create<GameStore>()(
           planetCount: state.map.planets.length,
           visibility: state.visibility === 'fog' ? 'fog' : 'classic',
           planetMultipliers: state.planetMultipliers === 'on' ? 'on' : 'off',
-          flexibleMovement: state.flexibleMovement === 'on' ? 'on' : 'off',
+          gameType: normalizeGameType(state.gameType),
+          flexibleMovement:
+            isTotalAnnihilation(normalizeGameType(state.gameType)) ||
+            state.flexibleMovement === 'on'
+              ? 'on'
+              : 'off',
         },
         pendingTurnReport: detail.latestEvents?.length ? detail.latestEvents : undefined,
         pendingTurnReportAcknowledged: false,
@@ -1388,6 +1475,9 @@ export const useGameStore = create<GameStore>()(
         ...(order.holdFleetId !== undefined ? { holdFleetId: order.holdFleetId } : {}),
         ...(order.redirectFleetId !== undefined ? { redirectFleetId: order.redirectFleetId } : {}),
         ...(order.splitFleetId !== undefined ? { splitFleetId: order.splitFleetId } : {}),
+        ...(order.builderCount !== undefined && order.builderCount > 0
+          ? { builderCount: order.builderCount }
+          : {}),
       }));
     } else {
       state = JSON.parse(detail.stateJson) as GameState;
@@ -1425,7 +1515,12 @@ export const useGameStore = create<GameStore>()(
         planetCount: state.map.planets.length,
         visibility: state.visibility === 'fog' ? 'fog' : 'classic',
         planetMultipliers: state.planetMultipliers === 'on' ? 'on' : 'off',
-        flexibleMovement: state.flexibleMovement === 'on' ? 'on' : 'off',
+        gameType: normalizeGameType(state.gameType),
+        flexibleMovement:
+          isTotalAnnihilation(normalizeGameType(state.gameType)) ||
+          state.flexibleMovement === 'on'
+            ? 'on'
+            : 'off',
       },
     };
     const { games } = get();
@@ -1509,16 +1604,206 @@ export const useGameStore = create<GameStore>()(
     set({ queuedOrders: queuedOrders.filter((_, i) => i !== index) });
   },
 
-  updateQueuedOrder: (index, shipCount) => {
+  updateQueuedOrder: (index, shipCount, builderCount) => {
     const { queuedOrders } = get();
     if (index < 0 || index >= queuedOrders.length) {
       return;
     }
+    const builders = Math.max(0, Math.floor(builderCount ?? 0));
     set({
-      queuedOrders: queuedOrders.map((o, i) =>
-        i === index ? { ...o, shipCount } : o,
+      queuedOrders: queuedOrders.map((order, orderIndex) => {
+        if (orderIndex !== index) {
+          return order;
+        }
+        const next = { ...order, shipCount };
+        if (builders > 0) {
+          next.builderCount = builders;
+        } else {
+          delete next.builderCount;
+        }
+        return next;
+      }),
+    });
+  },
+
+  holdFleet: (fleetId) => {
+    const record = get().getActiveRecord();
+    if (record === null) {
+      return;
+    }
+    const gameState = record.state;
+    const held = processHoldFleet(
+      gameState.map,
+      gameState.fleets,
+      { type: 'HOLD_FLEET', fleetId },
+      gameState.currentPlayerId,
+    );
+    const absorbed = absorbHoldingFleetsAtStructures(
+      held.fleets,
+      gameState.spaceStructures ?? [],
+    );
+    const nextState: GameState = {
+      ...gameState,
+      map: held.map,
+      fleets: absorbed.fleets,
+      spaceStructures: absorbed.spaceStructures,
+    };
+    set({
+      games: get().games.map((game) =>
+        game.id === record.id ? { ...game, state: nextState } : game,
+      ),
+      queuedOrders: get().queuedOrders.filter(
+        (order) =>
+          order.holdFleetId !== fleetId &&
+          order.redirectFleetId !== fleetId &&
+          order.splitFleetId !== fleetId,
       ),
     });
+  },
+
+  absorbHoldingFleetsAtStructures: () => {
+    const record = get().getActiveRecord();
+    if (record === null) {
+      return;
+    }
+    const gameState = record.state;
+    const structures = gameState.spaceStructures ?? [];
+    if (structures.length === 0) {
+      return;
+    }
+    const absorbed = absorbHoldingFleetsAtStructures(gameState.fleets, structures);
+    if (
+      absorbed.fleets.length === gameState.fleets.length &&
+      absorbed.spaceStructures === structures
+    ) {
+      return;
+    }
+    set({
+      games: get().games.map((game) =>
+        game.id === record.id
+          ? {
+              ...game,
+              state: {
+                ...gameState,
+                fleets: absorbed.fleets,
+                spaceStructures: absorbed.spaceStructures,
+              },
+            }
+          : game,
+      ),
+    });
+  },
+
+  startSpaceBuild: (fleetId, kind) => {
+    const record = get().getActiveRecord();
+    if (record === null) {
+      return 'No active game';
+    }
+    const gameState = record.state;
+    try {
+      const fleet = gameState.fleets.find((candidate) => candidate.id === fleetId);
+      // Leave-here used to only queue until end-turn; stop in place first if needed.
+      let map = gameState.map;
+      let fleets = gameState.fleets;
+      if (fleet !== undefined && fleet.holding !== true) {
+        const held = processHoldFleet(
+          map,
+          fleets,
+          { type: 'HOLD_FLEET', fleetId },
+          gameState.currentPlayerId,
+        );
+        map = held.map;
+        fleets = held.fleets;
+      }
+      const result = processStartSpaceBuild(
+        map,
+        fleets,
+        gameState.players,
+        gameState.spaceStructures ?? [],
+        { type: 'START_SPACE_BUILD', fleetId, kind },
+        gameState.currentPlayerId,
+        gameState.turnNumber,
+      );
+      const nextState: GameState = {
+        ...gameState,
+        map,
+        fleets: result.fleets,
+        players: result.players,
+        spaceStructures: result.spaceStructures,
+      };
+      set({
+        games: get().games.map((game) =>
+          game.id === record.id ? { ...game, state: nextState } : game,
+        ),
+        queuedOrders: get().queuedOrders.filter(
+          (order) =>
+            order.holdFleetId !== fleetId &&
+            order.redirectFleetId !== fleetId &&
+            order.splitFleetId !== fleetId,
+        ),
+      });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : 'Could not start build';
+    }
+  },
+
+  keepSpaceStructure: (structureId) => {
+    const record = get().getActiveRecord();
+    if (record === null) {
+      return;
+    }
+    const gameState = record.state;
+    try {
+      const spaceStructures = processKeepSpaceStructure(
+        gameState.spaceStructures ?? [],
+        { type: 'KEEP_SPACE_STRUCTURE', structureId },
+        gameState.currentPlayerId,
+      );
+      set({
+        games: get().games.map((game) =>
+          game.id === record.id ? { ...game, state: { ...gameState, spaceStructures } } : game,
+        ),
+      });
+    } catch {
+      // Ignore invalid keep attempts.
+    }
+  },
+
+  scrapSpaceStructure: (structureId) => {
+    const record = get().getActiveRecord();
+    if (record === null) {
+      return;
+    }
+    const gameState = record.state;
+    try {
+      const result = processScrapSpaceStructure(
+        gameState.spaceStructures ?? [],
+        gameState.fleets,
+        { type: 'SCRAP_SPACE_STRUCTURE', structureId },
+        gameState.currentPlayerId,
+        gameState.turnNumber,
+        gameState.roundNumber,
+        gameState.structureBattleRemnants,
+      );
+      set({
+        games: get().games.map((game) =>
+          game.id === record.id
+            ? {
+                ...game,
+                state: {
+                  ...gameState,
+                  fleets: result.fleets,
+                  spaceStructures: result.spaceStructures,
+                  structureBattleRemnants: result.structureBattleRemnants,
+                },
+              }
+            : game,
+        ),
+      });
+    } catch {
+      // Ignore invalid scrap attempts.
+    }
   },
 
   queueBuildOrder: (planetId, buildingType) => {
@@ -1704,6 +1989,47 @@ export const useGameStore = create<GameStore>()(
             productionSlider: clampedValue,
           }
         : planet,
+    );
+
+    set({
+      games: get().games.map((g) =>
+        g.id === record.id
+          ? {
+              ...g,
+              state: {
+                ...g.state,
+                map: {
+                  ...g.state.map,
+                  planets: nextPlanets,
+                },
+              },
+            }
+          : g,
+      ),
+    });
+  },
+
+  setPlanetBuildPlan: (planetId, plan) => {
+    const record = get().getActiveRecord();
+    if (record === null || !isTotalAnnihilation(record.state.gameType)) {
+      return;
+    }
+
+    const gameState = record.state;
+    const currentPlayerId = gameState.currentPlayerId;
+    const planet = gameState.map.planets.find((p) => p.id === planetId);
+    if (planet === undefined || planet.owner !== currentPlayerId) {
+      return;
+    }
+
+    const nextPlan = normalizeBuildPlan(plan);
+    const nextPlanets = gameState.map.planets.map((candidate) =>
+      candidate.id === planetId
+        ? {
+            ...candidate,
+            buildPlan: nextPlan,
+          }
+        : candidate,
     );
 
     set({

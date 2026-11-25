@@ -5,6 +5,8 @@ function SliderWeb(props: {
   minimumValue: number;
   maximumValue: number;
   onValueChange: (v: number) => void;
+  onSlidingStart?: (v: number) => void;
+  onSlidingComplete?: (v: number) => void;
   style?: object;
 }) {
   return (
@@ -14,6 +16,21 @@ function SliderWeb(props: {
       max={props.maximumValue}
       value={props.value}
       step={0.01}
+      onPointerDown={(event) => {
+        const input = event.currentTarget;
+        try {
+          input.setPointerCapture(event.pointerId);
+        } catch {
+          // A pointer the browser will not capture still ends on pointerup.
+        }
+        props.onSlidingStart?.(Number(input.value));
+      }}
+      onPointerUp={(event) => {
+        props.onSlidingComplete?.(Number(event.currentTarget.value));
+      }}
+      onPointerCancel={(event) => {
+        props.onSlidingComplete?.(Number(event.currentTarget.value));
+      }}
       onChange={e => props.onValueChange(Number(e.target.value))}
       style={{ width: '100%', accentColor: '#4a90e2', ...(props.style as object) }}
     />
