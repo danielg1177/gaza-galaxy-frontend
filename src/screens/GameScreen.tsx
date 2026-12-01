@@ -2620,12 +2620,13 @@ function findFleetAtMapCoords(
   return best;
 }
 
-type BoxSelectAction = 'send' | 'schedule' | 'cancel_schedules' | 'slider';
+type BoxSelectAction = 'send' | 'schedule' | 'cancel_schedules' | 'cancel_departures' | 'slider';
 
 const BOX_SELECT_ACTIONS: { id: BoxSelectAction; label: string }[] = [
   { id: 'send', label: 'Send all troops' },
   { id: 'schedule', label: 'Schedule send all' },
   { id: 'cancel_schedules', label: 'Cancel schedules' },
+  { id: 'cancel_departures', label: 'Cancel schedules and movements' },
   { id: 'slider', label: 'Set troop / gold' },
 ];
 
@@ -2647,6 +2648,8 @@ function boxSelectHint(
       return 'Drag a box around planets to schedule';
     case 'cancel_schedules':
       return 'Drag a box to cancel their schedules';
+    case 'cancel_departures':
+      return 'Drag a box to cancel schedules and departures';
     case 'slider':
       return 'Drag a box to set troop / gold';
   }
@@ -3644,6 +3647,9 @@ export default function GameScreen() {
   const cancelScheduledMovement = useGameStore((s) => s.cancelScheduledMovement);
   const cancelScheduledMovementsFromPlanets = useGameStore(
     (s) => s.cancelScheduledMovementsFromPlanets,
+  );
+  const cancelSchedulesAndDeparturesFromPlanets = useGameStore(
+    (s) => s.cancelSchedulesAndDeparturesFromPlanets,
   );
   const holdFleet = useGameStore((s) => s.holdFleet);
   const absorbHoldingFleetsAtStructures = useGameStore((s) => s.absorbHoldingFleetsAtStructures);
@@ -5528,7 +5534,8 @@ export default function GameScreen() {
           center.y <= mapBottom
         ) {
           // Send still requires troops or a queued outbound. Schedule, cancel, and
-          // the slider apply to every owned planet in the box, including empty ones.
+          // the slider apply to every owned planet in the box, including empty ones
+          // that may still have a standing order or a queued departure.
           if (boxSelectAction === 'send') {
             const hasQueuedOrder = queuedOrders.some(
               (o) => !isBuildOrder(o) && o.fromPlanetId === planet.id,
@@ -5550,6 +5557,12 @@ export default function GameScreen() {
 
       if (boxSelectAction === 'cancel_schedules') {
         cancelScheduledMovementsFromPlanets(selectedIds);
+        clearBoxSelection();
+        return;
+      }
+
+      if (boxSelectAction === 'cancel_departures') {
+        cancelSchedulesAndDeparturesFromPlanets(selectedIds);
         clearBoxSelection();
         return;
       }
@@ -5588,6 +5601,7 @@ export default function GameScreen() {
       queuedOrders,
       boxSelectAction,
       cancelScheduledMovementsFromPlanets,
+      cancelSchedulesAndDeparturesFromPlanets,
       clearBoxSelection,
       isBoxSelectAwaitingDestSV,
       isBoxSelecting,

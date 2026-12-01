@@ -263,6 +263,8 @@ export interface GameStore {
   scheduleSendAll: (fromPlanetIds: string[], toPlanetId: string) => void;
   cancelScheduledMovement: (id: string) => void;
   cancelScheduledMovementsFromPlanets: (fromPlanetIds: string[]) => void;
+  /** Drop standing orders and this turn's outbound sends from these planets. */
+  cancelSchedulesAndDeparturesFromPlanets: (fromPlanetIds: string[]) => void;
   seedQueuedOrdersFromSchedules: () => void;
   /** Stop a fleet in space immediately (mid-turn). */
   holdFleet: (fleetId: string) => void;
@@ -2263,6 +2265,58 @@ export const useGameStore = create<GameStore>()(
             }
           : g,
       ),
+    });
+  },
+
+  cancelSchedulesAndDeparturesFromPlanets: (fromPlanetIds) => {
+    const record = get().getActiveRecord();
+    if (record === null || fromPlanetIds.length === 0) {
+      return;
+    }
+    const currentPlayerId = record.state.currentPlayerId;
+    const origins = new Set(fromPlanetIds);
+    const existing = record.state.scheduledMovements ?? [];
+    const nextSchedules = existing.filter(
+      (movement) => !(movement.ownerId === currentPlayerId && origins.has(movement.fromPlanetId)),
+    );
+    const queuedOrders = get().queuedOrders.filter((order) => {
+      if (
+        order.holdFleetId !== undefined ||
+        order.redirectFleetId !== undefined ||
+        order.splitFleetId !== undefined
+      ) {
+        return true;
+      }
+      return !origins.has(order.fromPlanetId);
+    });
+    const pending = get().pendingFleet;
+    const clearPending =
+      pending !== null &&
+      pending.holdFleetId === undefined &&
+      pending.redirectFleetId === undefined &&
+      pending.splitFleetId === undefined &&
+      origins.has(pending.fromPlanetId);
+    if (
+      nextSchedules.length === existing.length &&
+      queuedOrders.length === get().queuedOrders.length &&
+      !clearPending
+    ) {
+      return;
+    }
+    set({
+      games: get().games.map((g) =>
+        g.id === record.id
+          ? {
+              ...g,
+              state: {
+                ...g.state,
+                scheduledMovements: nextSchedules,
+              },
+            }
+          : g,
+      ),
+      queuedOrders,
+      ...(clearPending ? { pendingFleet: null } : {}),
     });
   },
 
