@@ -41,12 +41,7 @@ const MAX_PLACEMENT_ATTEMPTS_PER_PLANET = 2000;
 const MAX_SPACING_ATTEMPTS = 25;
 const PLANET_EDGE_PADDING = 2;
 
-/** Half-width so a corridor can fit three planets across — never a single-file line. */
-function threePlanetCorridorHalf(minDistance: number): number {
-  return minDistance;
-}
-
-/** Scatter across 2–3 banks of a corridor so it never collapses to a single-file spine. */
+/** Scatter across banks of a short connectivity corridor. */
 function sampleCorridorOffset(
   rng: () => number,
   halfWidth: number,
@@ -303,7 +298,8 @@ function placePlanetsCluster(
 
 /**
  * Spiral shape: 2 curved logarithmic arms winding outward from the centre.
- * Each arm's angle increases with distance, producing a natural galaxy spiral.
+ * Each arm is a broad swath, about eight planets across at the rim, with a
+ * clear gap between the arms.
  */
 function placePlanetsSpiral(
   rng: () => number,
@@ -320,10 +316,7 @@ function placePlanetsSpiral(
   // How many radians of twist per unit of radius (tighter = more wound)
   const curveFactor = 0.045;
   const armCount = 2;
-  const lateralHalf = Math.max(
-    maxRadius * 0.1,
-    threePlanetCorridorHalf(virtualMinDistance),
-  );
+  const armHalf = Math.max(virtualMinDistance * 5.5, maxRadius * 0.36);
 
   const positions: Position[] = [];
 
@@ -333,16 +326,10 @@ function placePlanetsSpiral(
 
     let placed = false;
     for (let attempt = 0; attempt < MAX_PLACEMENT_ATTEMPTS_PER_PLANET; attempt++) {
-      // Bias toward middle of the arm (avoid empty core and fringe)
-      const spineRadius = maxRadius * (0.1 + rng() * 0.8);
-      // Spiral twist: angle grows linearly with radius
+      const spineRadius = maxRadius * (0.12 + rng() * 0.74);
       const angle = armBaseAngle + spineRadius * curveFactor;
-      const lateral = sampleCorridorOffset(
-        rng,
-        lateralHalf,
-        virtualMinDistance,
-        3,
-      );
+      const taper = 0.8 + 0.2 * (spineRadius / maxRadius);
+      const lateral = (rng() - 0.5) * 2 * armHalf * taper;
 
       const x = Math.round(
         virtualCx + Math.cos(angle) * spineRadius - Math.sin(angle) * lateral,
@@ -586,141 +573,6 @@ function growConstrainedOrFallback(
   return null;
 }
 
-function distanceToPolyline(point: Position, waypoints: Position[]): number {
-  let min = Infinity;
-  for (let i = 0; i < waypoints.length - 1; i++) {
-    const ax = waypoints[i].x;
-    const ay = waypoints[i].y;
-    const bx = waypoints[i + 1].x;
-    const by = waypoints[i + 1].y;
-    const dx = bx - ax;
-    const dy = by - ay;
-    const lenSq = dx * dx + dy * dy || 1;
-    const t = Math.max(0, Math.min(1, ((point.x - ax) * dx + (point.y - ay) * dy) / lenSq));
-    const px = ax + dx * t;
-    const py = ay + dy * t;
-    min = Math.min(min, Math.hypot(point.x - px, point.y - py));
-  }
-  return min;
-}
-
-function polylineLength(line: Position[]): number {
-  let total = 0;
-  for (let i = 0; i < line.length - 1; i++) {
-    total += euclideanDistance(line[i], line[i + 1]);
-  }
-  return total;
-}
-
-function pointAndTangentOnPolyline(
-  line: Position[],
-  dist: number,
-): { x: number; y: number; angle: number } {
-  let remaining = dist;
-  for (let i = 0; i < line.length - 1; i++) {
-    const d = euclideanDistance(line[i], line[i + 1]);
-    if (remaining <= d || i === line.length - 2) {
-      const t = d === 0 ? 0 : Math.min(1, remaining / Math.max(d, 1e-6));
-      const dx = line[i + 1].x - line[i].x;
-      const dy = line[i + 1].y - line[i].y;
-      return {
-        x: line[i].x + dx * t,
-        y: line[i].y + dy * t,
-        angle: Math.atan2(dy, dx),
-      };
-    }
-    remaining -= d;
-  }
-  const last = line[line.length - 1];
-  const prev = line[Math.max(0, line.length - 2)];
-  return {
-    x: last.x,
-    y: last.y,
-    angle: Math.atan2(last.y - prev.y, last.x - prev.x),
-  };
-}
-
-function placeAlongPolylines(
-  rng: () => number,
-  planetCount: number,
-  width: number,
-  height: number,
-  virtualMinDistance: number,
-  polylines: Position[][],
-  lateralSigma: number,
-  shapeName: string,
-  laneCount = 3,
-): Position[] {
-  const virtualWidth = width * 2;
-  const virtualHeight = height * 2;
-  const pad = 8;
-  for (const line of polylines) {
-    for (const p of line) {
-      p.x = Math.max(pad, Math.min(virtualWidth - 1 - pad, p.x));
-      p.y = Math.max(pad, Math.min(virtualHeight - 1 - pad, p.y));
-    }
-  }
-  const lengths = polylines.map(polylineLength);
-  const totalLen = lengths.reduce((sum, n) => sum + n, 0);
-  const packedHalf =
-    (planetCount * virtualMinDistance * virtualMinDistance) / (2 * Math.max(totalLen, 1));
-  const minHalf =
-    laneCount <= 2
-      ? virtualMinDistance * 0.7
-      : threePlanetCorridorHalf(virtualMinDistance);
-  const sigma = Math.max(lateralSigma, packedHalf * 0.6, minHalf);
-  const positions: Position[] = [];
-
-  for (let i = 0; i < polylines.length; i++) {
-    const mid = pointAndTangentOnPolyline(polylines[i], lengths[i] * 0.5);
-    const seed = { x: Math.round(mid.x), y: Math.round(mid.y) };
-    if (isFarEnough(seed, positions, virtualMinDistance)) {
-      positions.push(seed);
-    }
-  }
-
-  const perLine = Math.max(1, Math.ceil(planetCount / polylines.length));
-  for (let i = positions.length; i < planetCount; i++) {
-    let placed = false;
-    const prefer = i % polylines.length;
-    const localIndex = Math.floor(i / polylines.length);
-    for (let attempt = 0; attempt < MAX_PLACEMENT_ATTEMPTS_PER_PLANET; attempt++) {
-      const lineIndex =
-        attempt < MAX_PLACEMENT_ATTEMPTS_PER_PLANET * 0.7
-          ? prefer
-          : Math.floor(rng() * polylines.length);
-      const jitter = attempt < MAX_PLACEMENT_ATTEMPTS_PER_PLANET * 0.5 ? rng() : rng() * perLine;
-      const t = ((localIndex + jitter) / perLine) % 1;
-      const along = pointAndTangentOnPolyline(
-        polylines[lineIndex],
-        t * Math.max(lengths[lineIndex], 1),
-      );
-      const spread = attempt < MAX_PLACEMENT_ATTEMPTS_PER_PLANET * 0.8 ? sigma : sigma * 1.6;
-      const lateral = sampleCorridorOffset(
-        rng,
-        spread,
-        virtualMinDistance,
-        laneCount,
-      );
-      const x = Math.round(along.x - Math.sin(along.angle) * lateral);
-      const y = Math.round(along.y + Math.cos(along.angle) * lateral);
-      if (x < 0 || x > virtualWidth - 1 || y < 0 || y > virtualHeight - 1) continue;
-      if (!isFarEnough({ x, y }, positions, virtualMinDistance)) continue;
-      positions.push({ x, y });
-      placed = true;
-      break;
-    }
-    if (!placed) {
-      throw new Error(
-        `Failed to place planet ${i} after ${MAX_PLACEMENT_ATTEMPTS_PER_PLANET} attempts (${shapeName} shape)`,
-      );
-    }
-  }
-
-  normalizePositionsToGrid(positions, width, height);
-  return positions;
-}
-
 /**
  * Binary shape: two organic-growth cores on opposite sides of the map.
  * Connectivity bridges form the corridor chokepoint when the cores stay apart.
@@ -770,50 +622,6 @@ function placePlanetsBinary(
 
   normalizePositionsToGrid(positions, width, height);
   return positions;
-}
-
-/**
- * Ribbon shape: a winding S-curve of planets grown along a polyline spine.
- * Long theater, meet-in-the-middle fights.
- */
-function placePlanetsRibbon(
-  rng: () => number,
-  planetCount: number,
-  width: number,
-  height: number,
-  virtualMinDistance: number,
-): Position[] {
-  const virtualWidth = width * 2;
-  const virtualHeight = height * 2;
-  const virtualCx = virtualWidth / 2;
-  const virtualCy = virtualHeight / 2;
-  const extent = Math.min(virtualWidth, virtualHeight);
-  const heading = rng() * Math.PI;
-  const phase = rng() * 2 * Math.PI;
-  const waves = 1.35 + rng() * 0.6;
-  const length = extent * 0.88;
-  const amplitude = extent * (0.28 + rng() * 0.08);
-  const waypointCount = 10;
-  const waypoints: Position[] = [];
-  for (let i = 0; i < waypointCount; i++) {
-    const t = i / (waypointCount - 1);
-    const along = (t - 0.5) * length;
-    const across = Math.sin(t * waves * Math.PI + phase) * amplitude;
-    waypoints.push({
-      x: Math.round(virtualCx + along * Math.cos(heading) - across * Math.sin(heading)),
-      y: Math.round(virtualCy + along * Math.sin(heading) + across * Math.cos(heading)),
-    });
-  }
-  return placeAlongPolylines(
-    rng,
-    planetCount,
-    width,
-    height,
-    virtualMinDistance,
-    [waypoints],
-    extent * 0.045,
-    'ribbon',
-  );
 }
 
 /**
@@ -961,8 +769,58 @@ function placePlanetsBrokenRing(
 }
 
 /**
- * Crossroads: two crossing diameters (X) or three rays from the centre (Y).
- * The junction is the contested prize; each arm is a starting theater.
+ * Straight arms of roughly constant width. The skeleton matches the original
+ * cross and star; the band is wide enough that an arm is a strip, not a
+ * single-file line.
+ */
+function placeAlongRays(
+  rng: () => number,
+  planetCount: number,
+  width: number,
+  height: number,
+  virtualMinDistance: number,
+  polylines: Position[][],
+  halfWidth: number,
+  shapeName: string,
+): Position[] {
+  const virtualWidth = width * 2;
+  const virtualHeight = height * 2;
+  const positions: Position[] = [];
+
+  for (let i = 0; i < planetCount; i++) {
+    const line = polylines[i % polylines.length];
+    const perLine = Math.ceil(planetCount / polylines.length);
+    const slot = Math.floor(i / polylines.length);
+    let placed = false;
+    for (let attempt = 0; attempt < MAX_PLACEMENT_ATTEMPTS_PER_PLANET; attempt++) {
+      const jitter = attempt < 40 ? rng() * 0.85 : rng() * perLine;
+      const t = ((slot + jitter) / perLine) % 1;
+      const ax = line[0].x + (line[line.length - 1].x - line[0].x) * t;
+      const ay = line[0].y + (line[line.length - 1].y - line[0].y) * t;
+      const angle = Math.atan2(line[line.length - 1].y - line[0].y, line[line.length - 1].x - line[0].x);
+      const lateral = (rng() - 0.5) * 2 * halfWidth;
+      const x = Math.round(ax - Math.sin(angle) * lateral);
+      const y = Math.round(ay + Math.cos(angle) * lateral);
+      if (x < 0 || x > virtualWidth - 1 || y < 0 || y > virtualHeight - 1) continue;
+      if (!isFarEnough({ x, y }, positions, virtualMinDistance)) continue;
+      positions.push({ x, y });
+      placed = true;
+      break;
+    }
+    if (!placed) {
+      throw new Error(
+        `Failed to place planet ${i} after ${MAX_PLACEMENT_ATTEMPTS_PER_PLANET} attempts (${shapeName} shape)`,
+      );
+    }
+  }
+
+  normalizePositionsToGrid(positions, width, height);
+  return positions;
+}
+
+/**
+ * Crossroads: an X of two crossing diameters, or a Y of three rays.
+ * Arms keep that silhouette and run several planets across.
  */
 function placePlanetsCrossroads(
   rng: () => number,
@@ -1008,14 +866,14 @@ function placePlanetsCrossroads(
     }
   }
 
-  return placeAlongPolylines(
+  return placeAlongRays(
     rng,
     planetCount,
     width,
     height,
     virtualMinDistance,
     polylines,
-    extent * 0.045,
+    Math.max(virtualMinDistance * 2.4, extent * 0.06),
     'crossroads',
   );
 }
@@ -1078,51 +936,7 @@ function placePlanetsClover(
 }
 
 /**
- * Coil: a single logarithmic arm winding out from the centre (nautilus).
- * Distinct from two-arm `spiral` and the S-curve `ribbon`.
- */
-function placePlanetsCoil(
-  rng: () => number,
-  planetCount: number,
-  width: number,
-  height: number,
-  virtualMinDistance: number,
-): Position[] {
-  const virtualWidth = width * 2;
-  const virtualHeight = height * 2;
-  const virtualCx = virtualWidth / 2;
-  const virtualCy = virtualHeight / 2;
-  const extent = Math.min(virtualWidth, virtualHeight);
-  const maxRadius = extent * 0.44;
-  const minRadius = maxRadius * 0.06;
-  const heading = rng() * 2 * Math.PI;
-  const turns = 1.65 + rng() * 0.7;
-  const waypointCount = 28;
-  const waypoints: Position[] = [];
-  for (let i = 0; i < waypointCount; i++) {
-    const t = i / (waypointCount - 1);
-    const angle = heading + t * turns * 2 * Math.PI;
-    const spineRadius = minRadius * Math.pow(maxRadius / minRadius, t);
-    waypoints.push({
-      x: Math.round(virtualCx + Math.cos(angle) * spineRadius),
-      y: Math.round(virtualCy + Math.sin(angle) * spineRadius),
-    });
-  }
-  return placeAlongPolylines(
-    rng,
-    planetCount,
-    width,
-    height,
-    virtualMinDistance,
-    [waypoints],
-    virtualMinDistance * 0.75,
-    'coil',
-    2,
-  );
-}
-
-/**
- * Barred: a thick central bar with two short arms off the ends
+ * Barred: a thick central bar with two bulky arms off opposite ends
  * (barred-spiral galaxy). Distinct from `spiral` and `crossroads`.
  */
 function placePlanetsBarred(
@@ -1138,47 +952,58 @@ function placePlanetsBarred(
   const virtualCy = virtualHeight / 2;
   const extent = Math.min(virtualWidth, virtualHeight);
   const heading = rng() * Math.PI;
-  const barLen = extent * 0.34;
-  const armLen = extent * 0.3;
-  const armSweep = 0.65 + rng() * 0.35;
-  const end1: Position = {
-    x: Math.round(virtualCx + Math.cos(heading) * barLen),
-    y: Math.round(virtualCy + Math.sin(heading) * barLen),
+  const ux = Math.cos(heading);
+  const uy = Math.sin(heading);
+  const px = -uy;
+  const py = ux;
+  const barLen = extent * 0.16;
+  const barHalfWidth = extent * 0.1;
+  const armR = extent * 0.22;
+  const end1 = { x: virtualCx + ux * barLen, y: virtualCy + uy * barLen };
+  const end2 = { x: virtualCx - ux * barLen, y: virtualCy - uy * barLen };
+  const arm1 = {
+    x: end1.x + px * (barHalfWidth + armR * 0.2) + ux * armR * 0.2,
+    y: end1.y + py * (barHalfWidth + armR * 0.2) + uy * armR * 0.2,
   };
-  const end2: Position = {
-    x: Math.round(virtualCx - Math.cos(heading) * barLen),
-    y: Math.round(virtualCy - Math.sin(heading) * barLen),
+  const arm2 = {
+    x: end2.x - px * (barHalfWidth + armR * 0.2) - ux * armR * 0.2,
+    y: end2.y - py * (barHalfWidth + armR * 0.2) - uy * armR * 0.2,
   };
-  const a1 = heading + Math.PI / 2 + armSweep * 0.15;
-  const a2 = heading - Math.PI / 2 + armSweep * 0.15;
-  const polylines: Position[][] = [
-    [end2, { x: Math.round(virtualCx), y: Math.round(virtualCy) }, end1],
-    [
-      end1,
-      {
-        x: Math.round(end1.x + Math.cos(a1) * armLen),
-        y: Math.round(end1.y + Math.sin(a1) * armLen),
-      },
-    ],
-    [
-      end2,
-      {
-        x: Math.round(end2.x + Math.cos(a2) * armLen),
-        y: Math.round(end2.y + Math.sin(a2) * armLen),
-      },
-    ],
-  ];
+  const positions: Position[] = [];
 
-  return placeAlongPolylines(
-    rng,
-    planetCount,
-    width,
-    height,
-    virtualMinDistance,
-    polylines,
-    extent * 0.05,
-    'barred',
-  );
+  for (let i = 0; i < planetCount; i++) {
+    const region = i % 3;
+    let placed = false;
+    for (let attempt = 0; attempt < MAX_PLACEMENT_ATTEMPTS_PER_PLANET; attempt++) {
+      let x: number;
+      let y: number;
+      if (region === 0) {
+        const t = rng();
+        const lateral = (rng() - 0.5) * 2 * barHalfWidth;
+        x = Math.round(end2.x + (end1.x - end2.x) * t + px * lateral);
+        y = Math.round(end2.y + (end1.y - end2.y) * t + py * lateral);
+      } else {
+        const center = region === 1 ? arm1 : arm2;
+        const mag = armR * Math.sqrt(rng());
+        const angle = rng() * 2 * Math.PI;
+        x = Math.round(center.x + Math.cos(angle) * mag);
+        y = Math.round(center.y + Math.sin(angle) * mag);
+      }
+      if (x < 0 || x > virtualWidth - 1 || y < 0 || y > virtualHeight - 1) continue;
+      if (!isFarEnough({ x, y }, positions, virtualMinDistance)) continue;
+      positions.push({ x, y });
+      placed = true;
+      break;
+    }
+    if (!placed) {
+      throw new Error(
+        `Failed to place planet ${i} after ${MAX_PLACEMENT_ATTEMPTS_PER_PLANET} attempts (barred shape)`,
+      );
+    }
+  }
+
+  normalizePositionsToGrid(positions, width, height);
+  return positions;
 }
 
 /**
@@ -1240,9 +1065,26 @@ function placePlanetsHourglass(
   return positions;
 }
 
+function distanceToPolyline(point: Position, waypoints: Position[]): number {
+  let min = Infinity;
+  for (let i = 0; i < waypoints.length - 1; i++) {
+    const ax = waypoints[i].x;
+    const ay = waypoints[i].y;
+    const bx = waypoints[i + 1].x;
+    const by = waypoints[i + 1].y;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy || 1;
+    const t = Math.max(0, Math.min(1, ((point.x - ax) * dx + (point.y - ay) * dy) / lenSq));
+    const px = ax + dx * t;
+    const py = ay + dy * t;
+    min = Math.min(min, Math.hypot(point.x - px, point.y - py));
+  }
+  return min;
+}
+
 /**
  * Lanes: two or three parallel rivers of planets.
- * Distinct from the single `ribbon`.
  */
 function placePlanetsLanes(
   rng: () => number,
@@ -1287,11 +1129,7 @@ function placePlanetsLanes(
     (planetCount * virtualMinDistance * virtualMinDistance * 1.5) / (2 * Math.max(spineLen, 1));
   const halfWidth = Math.min(
     laneGap * 0.28,
-    Math.max(
-      threePlanetCorridorHalf(virtualMinDistance),
-      extent * 0.05,
-      packedHalfW,
-    ),
+    Math.max(virtualMinDistance, extent * 0.05, packedHalfW),
   );
   const nearAnyLane = (p: Position): boolean =>
     polylines.some((line) => distanceToPolyline(p, line) <= halfWidth);
@@ -1352,8 +1190,8 @@ function placePlanetsLanes(
 }
 
 /**
- * Asterisk: four or five rays from a small hub.
- * Distinct from `crossroads` (X or Y, 2–3 arms).
+ * Asterisk: four or five straight rays from a hub.
+ * Same star as before, with each ray a few planets across.
  */
 function placePlanetsAsterisk(
   rng: () => number,
@@ -1382,14 +1220,14 @@ function placePlanetsAsterisk(
     ]);
   }
 
-  return placeAlongPolylines(
+  return placeAlongRays(
     rng,
     planetCount,
     width,
     height,
     virtualMinDistance,
     polylines,
-    extent * 0.04,
+    Math.max(virtualMinDistance * 2.1, extent * 0.05),
     'asterisk',
   );
 }
@@ -1589,9 +1427,6 @@ function placeByShape(
   if (shape === 'binary') {
     return placePlanetsBinary(rng, planetCount, width, height, virtualMinDistance);
   }
-  if (shape === 'ribbon') {
-    return placePlanetsRibbon(rng, planetCount, width, height, virtualMinDistance);
-  }
   if (shape === 'halo') {
     return placePlanetsHalo(rng, planetCount, width, height, virtualMinDistance);
   }
@@ -1603,9 +1438,6 @@ function placeByShape(
   }
   if (shape === 'clover') {
     return placePlanetsClover(rng, planetCount, width, height, virtualMinDistance);
-  }
-  if (shape === 'coil') {
-    return placePlanetsCoil(rng, planetCount, width, height, virtualMinDistance);
   }
   if (shape === 'barred') {
     return placePlanetsBarred(rng, planetCount, width, height, virtualMinDistance);

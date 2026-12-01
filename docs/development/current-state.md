@@ -1,7 +1,7 @@
 # Current State
 
 ## Last Updated
-2026-11-18 (Visibility setting: Classic or Fog)
+2026-12-01 (Map types: Ribbon and Coil removed; Lanes restored; Crossroads and Asterisk keep their arms)
 
 ## Overall Status
 
@@ -10,6 +10,7 @@
 Pass-and-play, AI, all map generation, combat, fog of war, and all UI polish is done. Auth layer, friends system, async game setup, in-game async integration, Expo push token registration, and notification deep-link to game are wired on the client.
 
 ## Completed
+- Map type no longer offers Ribbon or Coil. Those layouts were one long corridor about three planets wide. Lanes stays as two or three parallel rivers. Spiral arms are broad swaths. Crossroads keeps its X or Y, and Asterisk keeps its four or five rays, with each arm several planets across. Barred is a thick bar with two bulky arms. A saved game that still names a removed shape is treated as Random on Play Again.
 - Fog no longer shows ships another player sent earlier in the same round. The garrison still includes those troops, and the fleet stays hidden, until the round ends. Your own sends stay visible. A Fog AI plans from that same picture.
 - Any human member can delete a finished async game, or one nobody has touched for 7 days. Command Center ⋮ **Delete** follows `GET /games` `can_delete`. A touch is a game-row change, seat change, turn (including a mid-turn save), invite, or chat message. The creator, and the last sitting-in human after others forfeit, can still delete an active game. A week-idle Find Game lobby shows **Delete** beside **Leave** for non-hosts.
 - Create Game **Visibility**: **Classic** (default) or **Fog**. Classic keeps public planet class and hides enemy fleets. Fog shows class, owner, and troop count only within one turn of an owned planet (viewer fleet speed, capped at 15 clicks), and shows an enemy fleet's owner and size when that fleet is currently that close. Buildings and production stay hidden off your own worlds. Stored on `GameState.visibility` and async `map_config.visibility`. Play Again and open-lobby start reuse it. Older games with no value stay Classic.

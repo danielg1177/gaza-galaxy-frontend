@@ -64,19 +64,17 @@ Create Game exposes these as a **Map type** dropdown, plus **Random** (default),
 | `dense_core` | Radial density — planets biased toward the centre using inverse-square-root distribution; sparse edges |
 | `ring` | Annular band — planets in a ring (inner void ~40% of radius, ring thickness ~45%); empty centre and outer fringe |
 | `cluster` | 3–5 independent blobs of planets scattered across the map; tight Gaussian spread and large centre separation so the groups stay distinct; creates natural chokepoints between groups |
-| `spiral` | Two curved logarithmic arms winding outward from the centre; spine radius uniform [8%, 96%] of max; Gaussian lateral scatter σ ≈ 10% of max radius; curve factor 0.045 rad/unit |
+| `spiral` | Two curved logarithmic arms winding outward from the centre; each arm is a broad swath several planets across, tapering only slightly, with a gap between the arms |
 | `crescent` | Open horseshoe band (arc span 216°–288°); seeded rotation so the bay faces a different direction each game; empty interior on the open side |
 | `binary` | Two organic-growth cores on opposite sides of the map; `ensureConnectivity` forms the corridor chokepoint when the cores stay apart |
-| `ribbon` | Winding S-curve sampled along a sine-wave spine (1.35–1.95 waves), at least two planets across; long linear theater, meet-in-the-middle fights |
 | `halo` | Two concentric rings — a tight inner prize ring and a thicker outer band, sampled by angle/radius with a void between them; `ensureConnectivity` adds spoke bridges when the gap exceeds fleet range |
 | `broken_ring` | Annular band with 2–3 seeded angular gaps (gates ~31°–48°); connectivity fills the gaps with 3-lane bridges |
-| `crossroads` | Two crossing diameters (X) or three rays from the centre (Y), sampled as 2–3-planet-wide arms; junction is the contested prize |
+| `crossroads` | An X of two crossing diameters, or a Y of three rays. Arms keep that straight silhouette and run several planets across; the junction is the contested prize |
 | `clover` | Three organic lobes equally spaced around a small hub; more regular than `cluster` |
-| `coil` | Single logarithmic arm winding ~1.7–2.4 turns from the centre (nautilus), two planets across; distinct from two-arm `spiral` |
-| `barred` | Central bar with two short arms off the ends (barred-spiral galaxy), sampled along those polylines at corridor width |
+| `barred` | Thick central bar with two bulky arms off opposite ends (barred-spiral galaxy); the bar and arms are filled regions, not thin corridors |
 | `hourglass` | Two overlapping disks filled uniformly, leaving a pinched waist (figure-8); distinct from separated `binary` cores |
-| `lanes` | Two or three parallel rivers of planets; each river is seeded and grown separately so they stay visually apart; distinct from the single `ribbon` |
-| `asterisk` | Four or five rays from a small hub, 2–3 planets across; distinct from `crossroads` (X or Y) |
+| `lanes` | Two or three parallel rivers of planets; each river is seeded and grown separately so they stay visually apart |
+| `asterisk` | Four or five straight rays from a hub, each a few planets across; distinct from `crossroads` (X or Y) |
 
 ### Minimum Distance Rule
 ```
@@ -181,6 +179,7 @@ Opponent **gold** and **researchPoints** remain visible in the player list for n
 - What is the target planet count range per player count?
 
 ## Changelog
+- 2026-12-01: Removed the thin-line maps `ribbon` and `coil`. `lanes` stays as two or three parallel rivers. `spiral` arms are broad swaths. `crossroads` and `asterisk` keep the original X/Y and star, with each arm several planets across. `barred` is a thick bar plus two bulky arms.
 - 2026-11-18: Fog sight is capped at 15 clicks (`min(effectiveSpeed(techLevel), 15)`). Fleet speed is unchanged.
 - 2026-11-18: Visibility setting. `applyVisibility` implements Classic (previous fog) and Fog (class, owner, and troops within one turn of flight; nearby enemy fleets).
 - 2026-09-17: Map-type preview planet dots are 50% larger (r 2.2→3.3). Tapping the preview opens a larger view of the same image; tap outside or the image to close. Random still shows `?` only (not tappable).
