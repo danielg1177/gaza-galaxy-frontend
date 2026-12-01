@@ -7131,6 +7131,11 @@ export default function GameScreen() {
   const mapPixelWidth = map.width * CELL_SIZE;
   const mapPixelHeight = map.height * CELL_SIZE;
   const isHumanTurn = status === 'active' && currentPlayerId === humanPlayer.id;
+  const asyncPlaysAgain =
+    isAsyncGame &&
+    showingLockScreen &&
+    !isViewingFinishedGame &&
+    !eliminatedPlayerPendingKnockout;
   const isKnockoutTurn = eliminatedPlayerPendingKnockout && isHumanTurn;
   const playerIsKnockedOut =
     players.find((p) => p.id === currentPlayerId)?.isEliminated === true;
@@ -9575,16 +9580,21 @@ export default function GameScreen() {
       )}
       {showingLockScreen &&
         !showingForfeitPrompt &&
-        (!isAsyncGame || isViewingFinishedGame) && (
+        (!isAsyncGame || isViewingFinishedGame || asyncPlaysAgain) && (
         <View style={[styles.lockScreen, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-          <Text style={styles.lockTitle}>Pass the device</Text>
+          <Text style={styles.lockTitle}>
+            {asyncPlaysAgain ? 'Your turn again' : 'Pass the device'}
+          </Text>
           <Text style={styles.lockTurnNumber}>Turn {roundNumber}</Text>
           <Text style={styles.lockPlayerName}>
             {isViewingFinishedGame
               ? 'See what happened in the last round'
               : `${currentTurnPlayerName}'s turn`}
           </Text>
-          <Pressable style={styles.lockExitButton} onPress={handleExitToHome}>
+          <Pressable
+            style={styles.lockExitButton}
+            onPress={asyncPlaysAgain ? () => resetGame() : handleExitToHome}
+          >
             <Text style={styles.lockExitButtonText}>Exit</Text>
           </Pressable>
           <Pressable style={styles.lockStartButton} onPress={dismissLockScreen}>

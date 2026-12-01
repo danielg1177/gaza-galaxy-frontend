@@ -504,6 +504,12 @@ export interface GameState {
   flexibleMovement?: FlexibleMovementMode;
   /** Absent on older saves. Treated as classic until a match is created as Total Annihilation. */
   gameType?: GameType;
+  /**
+   * When two humans are commanding, the human who leads this round.
+   * Null or absent means this round still follows seat order; the next round
+   * wrap records the leader and the two humans start swapping.
+   */
+  roundFirstPlayerId?: string | null;
   status: 'active' | 'finished';
   winnerId: string | null;
   /** Persistent fog-of-war brain state for each AI player. Keyed by player id. */

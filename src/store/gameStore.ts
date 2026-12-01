@@ -17,6 +17,7 @@ import { HOME_PLANET_CLASS_CONFIG, placeSpawns } from '../game/spawnPlacer';
 import {
   resolveTurn,
   advanceToNextNonEliminatedPlayer,
+  humanLeadForRound,
   scheduledMovementId,
   collectScheduledQueueOrders,
   processStartSpaceBuild,
@@ -1145,7 +1146,8 @@ export function generateInitialGameState(config: GameConfig, seed: number): Game
     fleets: [],
     turnNumber: 1,
     roundNumber: 1,
-    currentPlayerId: players[0].id,
+    currentPlayerId: humanLeadForRound(players, config.playMode, 1) ?? players[0].id,
+    roundFirstPlayerId: humanLeadForRound(players, config.playMode, 1),
     seed,
     playMode: config.playMode,
     visibility: isTotalAnnihilation(gameType) || config.visibility === 'fog' ? 'fog' : 'classic',
@@ -2520,6 +2522,13 @@ export const useGameStore = create<GameStore>()(
       newPendingFarewellIds = finalState.pendingFarewellPlayerIds ?? [];
     }
 
+    const continuingHuman = finalState.players.find((player) => player.id === humanPlayer.id);
+    const samePlayerPlaysAgain =
+      isAsync &&
+      finalState.status === 'active' &&
+      finalState.currentPlayerId === humanPlayer.id &&
+      continuingHuman !== undefined &&
+      continuingHuman.isEliminated !== true;
     const showLock =
       finalState.playMode === 'passAndPlay' && finalState.status === 'active';
     const newArchive = { ...get().playerBattleArchiveByPlayerId };
@@ -2538,7 +2547,7 @@ export const useGameStore = create<GameStore>()(
       newTurnReport[playerId] =
         existing === undefined ? playerEvents : [...existing, ...playerEvents];
     }
-    if (isAsync) {
+    if (isAsync && !samePlayerPlaysAgain) {
       delete newArchive[humanPlayer.id];
       delete newTurnReport[humanPlayer.id];
     }
@@ -2607,8 +2616,27 @@ export const useGameStore = create<GameStore>()(
           roundNumber: preRoundNumber,
           events,
         });
-        get().resetGame();
-        set({ isSubmittingTurn: false, shouldReturnHome: true });
+        if (samePlayerPlaysAgain) {
+          set({
+            isSubmittingTurn: false,
+            shouldReturnHome: false,
+            showingLockScreen: true,
+            games: get().games.map((g) =>
+              g.id === record.id
+                ? {
+                    ...g,
+                    serverTurnNumber: finalState.turnNumber,
+                    serverRoundNumber: finalState.roundNumber,
+                    asyncIsMyTurn: true,
+                  }
+                : g,
+            ),
+          });
+          get().seedQueuedOrdersFromSchedules();
+        } else {
+          get().resetGame();
+          set({ isSubmittingTurn: false, shouldReturnHome: true });
+        }
       } catch (err) {
         console.error('[endTurn] submitTurn failed:', err);
         restorePreSubmitSnapshot();

@@ -416,7 +416,98 @@ function applyArrivalsAtDestinations(
 export function advanceToNextNonEliminatedPlayer(state: GameState): GameState {
   return {
     ...state,
-    currentPlayerId: nextNonEliminatedPlayerId(state.players, state.currentPlayerId),
+    currentPlayerId: nextTurnSeat(
+      state.players,
+      state.playMode,
+      state.roundNumber,
+      state.currentPlayerId,
+    ).nextId,
+  };
+}
+
+/**
+ * Who acts this round, in order.
+ * With exactly two humans still commanding their own empire, they both go
+ * before any AI and swap who leads each round. `roundFirstPlayerId` is that
+ * leader. While it is unset (a match already underway before the swap existed),
+ * this round stays in seat order and the next wrap installs the leader.
+ */
+export function turnCycle(
+  players: Player[],
+  playMode: GameState['playMode'],
+  roundFirstPlayerId?: string | null,
+): string[] {
+  const active = players.filter((player) => !player.isEliminated);
+  const humans = active.filter((player) => !isAiControlled(player, playMode));
+  if (humans.length !== 2) {
+    return active.map((player) => player.id);
+  }
+  const [first, second] = humans;
+  const leader = humans.find((player) => player.id === roundFirstPlayerId);
+  if (leader === undefined) {
+    return active.map((player) => player.id);
+  }
+  const follower = leader.id === first.id ? second : first;
+  const rest = active.filter((player) => player.id !== first.id && player.id !== second.id);
+  return [leader.id, follower.id, ...rest.map((player) => player.id)];
+}
+
+export function humanLeadForRound(
+  players: Player[],
+  playMode: GameState['playMode'],
+  roundNumber: number,
+): string | null {
+  const humans = players.filter(
+    (player) => !player.isEliminated && !isAiControlled(player, playMode),
+  );
+  if (humans.length !== 2) {
+    return null;
+  }
+  const [first, second] = humans;
+  return (roundNumber % 2 === 1 ? first : second).id;
+}
+
+export function nextTurnSeat(
+  players: Player[],
+  playMode: GameState['playMode'],
+  roundNumber: number,
+  currentPlayerId: string,
+  roundFirstPlayerId?: string | null,
+): { nextId: string; isRoundWrap: boolean; roundFirstPlayerId: string | null } {
+  const cycle = turnCycle(players, playMode, roundFirstPlayerId);
+  const twoHumans = humanLeadForRound(players, playMode, roundNumber) !== null;
+  const index = cycle.indexOf(currentPlayerId);
+  if (index === -1 || index < cycle.length - 1) {
+    const nextId =
+      index === -1
+        ? nextNonEliminatedPlayerId(players, currentPlayerId)
+        : cycle[index + 1];
+    const currentIndex = players.findIndex((player) => player.id === currentPlayerId);
+    const nextIndex = players.findIndex((player) => player.id === nextId);
+    const wrappedBySeat = index === -1 && currentIndex !== -1 && nextIndex <= currentIndex;
+    if (wrappedBySeat && twoHumans) {
+      const nextLead = humanLeadForRound(players, playMode, roundNumber + 1);
+      return {
+        nextId: nextLead ?? nextId,
+        isRoundWrap: true,
+        roundFirstPlayerId: nextLead,
+      };
+    }
+    return {
+      nextId,
+      isRoundWrap: false,
+      roundFirstPlayerId: twoHumans ? (roundFirstPlayerId ?? null) : null,
+    };
+  }
+  const nextLead = twoHumans ? humanLeadForRound(players, playMode, roundNumber + 1) : null;
+  if (nextLead !== null) {
+    return { nextId: nextLead, isRoundWrap: true, roundFirstPlayerId: nextLead };
+  }
+  const nextRound = turnCycle(players, playMode, null);
+  return {
+    nextId: nextRound[0] ?? currentPlayerId,
+    isRoundWrap: true,
+    roundFirstPlayerId: null,
   };
 }
 
@@ -1435,10 +1526,14 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
   // Pre-compute whether this turn is a round-wrap so production can run
   // before any step-2 early-arrival combat — guarding against the case where
   // an enemy fleet is resolved here before runProduction is ever called.
-  const preCurrentIndex = state.players.findIndex((p) => p.id === state.currentPlayerId);
-  const preNextId = nextNonEliminatedPlayerId(state.players, state.currentPlayerId);
-  const preNextIndex = state.players.findIndex((p) => p.id === preNextId);
-  const willRoundWrap = state.status === 'active' && preNextIndex <= preCurrentIndex;
+  const preSeat = nextTurnSeat(
+    state.players,
+    state.playMode,
+    state.roundNumber,
+    state.currentPlayerId,
+    state.roundFirstPlayerId,
+  );
+  const willRoundWrap = state.status === 'active' && preSeat.isRoundWrap;
   let productionAlreadyRan = false;
   if (willRoundWrap) {
     const { map: productionMap, players: productionPlayers } = runProduction(
@@ -1621,17 +1716,24 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
     winnerId = survivingPlayers[0].id;
   }
 
-  const currentPlayerId =
+  const nextSeat =
     status === 'active'
-      ? nextNonEliminatedPlayerId(players, state.currentPlayerId)
-      : state.currentPlayerId;
-
-  const currentPlayerIndex = state.players.findIndex((p) => p.id === state.currentPlayerId);
-  const nextPlayerIndex = players.findIndex((p) => p.id === currentPlayerId);
-  // One turn = one player's action batch. One round = one full cycle of all non-eliminated players.
-  // Round-gated simulation (fleet transit + production) ticks only when player order wraps back
-  // to the start of the cycle, never on every individual player turn.
-  const isRoundWrap = status === 'active' && nextPlayerIndex <= currentPlayerIndex;
+      ? nextTurnSeat(
+          players,
+          state.playMode,
+          state.roundNumber,
+          state.currentPlayerId,
+          state.roundFirstPlayerId,
+        )
+      : {
+          nextId: state.currentPlayerId,
+          isRoundWrap: false,
+          roundFirstPlayerId: null as string | null,
+        };
+  const currentPlayerId = nextSeat.nextId;
+  // One turn = one player's action batch. One round = one full cycle of whoever
+  // still acts. Round-gated simulation ticks only when that cycle completes.
+  const isRoundWrap = status === 'active' && nextSeat.isRoundWrap;
 
   if (isRoundWrap) {
     if (!productionAlreadyRan) {
@@ -1774,6 +1876,7 @@ export function resolveTurn(state: GameState, input: TurnInput): ResolveTurnResu
     turnNumber: nextTurnNumber,
     roundNumber,
     currentPlayerId,
+    roundFirstPlayerId: nextSeat.roundFirstPlayerId,
     status,
     winnerId,
     aiStates,
