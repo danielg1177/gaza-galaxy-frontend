@@ -26,6 +26,7 @@ interface ConversationModalProps {
   gameId: number;
   gameName: string;
   myUserId: number;
+  onMessagesRead?: (gameId: number) => void;
 }
 
 const COLORS = {
@@ -82,6 +83,7 @@ export const ConversationModal: React.FC<ConversationModalProps> = ({
   gameId,
   gameName,
   myUserId,
+  onMessagesRead,
 }) => {
   const insets = useSafeAreaInsets();
   const activeGameMessages = useGameStore((s) => s.activeGameMessages);
@@ -99,6 +101,21 @@ export const ConversationModal: React.FC<ConversationModalProps> = ({
   const listRef = useRef<FlatList<GameMessage>>(null);
   const prevVisibleRef = useRef(visible);
   const initialLoadDoneRef = useRef(false);
+  const notifiedReadRef = useRef(false);
+  const onMessagesReadRef = useRef(onMessagesRead);
+  onMessagesReadRef.current = onMessagesRead;
+
+  const noteMessagesLoaded = useCallback((loaded: boolean) => {
+    if (!loaded) {
+      return;
+    }
+    initialLoadDoneRef.current = true;
+    if (notifiedReadRef.current) {
+      return;
+    }
+    notifiedReadRef.current = true;
+    onMessagesReadRef.current?.(gameId);
+  }, [gameId]);
 
   const handleClose = useCallback(() => {
     clearMessages();
@@ -115,23 +132,22 @@ export const ConversationModal: React.FC<ConversationModalProps> = ({
 
   useEffect(() => {
     if (visible && !prevVisibleRef.current) {
-      void fetchMessages(gameId).then(() => {
-        initialLoadDoneRef.current = true;
-      });
+      void fetchMessages(gameId).then(noteMessagesLoaded);
     }
     if (!visible) {
       initialLoadDoneRef.current = false;
+      notifiedReadRef.current = false;
     }
     prevVisibleRef.current = visible;
-  }, [visible, gameId, fetchMessages]);
+  }, [visible, gameId, fetchMessages, noteMessagesLoaded]);
 
   useEffect(() => {
     if (!visible) return;
     const intervalId = setInterval(() => {
-      void fetchMessages(gameId);
+      void fetchMessages(gameId).then(noteMessagesLoaded);
     }, 5000);
     return () => clearInterval(intervalId);
-  }, [visible, gameId, fetchMessages]);
+  }, [visible, gameId, fetchMessages, noteMessagesLoaded]);
 
   const scrollToEnd = useCallback((animated = true) => {
     listRef.current?.scrollToEnd({ animated });

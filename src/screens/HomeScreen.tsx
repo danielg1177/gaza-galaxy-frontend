@@ -570,6 +570,8 @@ export default function HomeScreen() {
   const [invites, setInvites] = useState<ApiInvite[]>([]);
   const [inviteLoadingId, setInviteLoadingId] = useState<number | null>(null);
   const [asyncGames, setAsyncGames] = useState<ApiGame[]>([]);
+  const messageReadGeneration = useRef(new Map<number, number>());
+  const messageReadClock = useRef(0);
   const [asyncGamesLoading, setAsyncGamesLoading] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [loadingGameId, setLoadingGameId] = useState<number | null>(null);
@@ -643,18 +645,26 @@ export default function HomeScreen() {
       setAsyncGamesLoading(true);
     }
 
+    const readGenerationAtStart = new Map(messageReadGeneration.current);
     try {
       const list = await listGames();
       const userId = useAuthStore.getState().currentUser?.id;
-      const mapped = list.map((game) =>
-        sessionCreatedGameIds.has(game.id) && userId != null
-          ? {
-              ...game,
-              createdByUserId: game.createdByUserId ?? userId,
-              isCreator: game.isCreator ?? true,
-            }
-          : game,
-      );
+      const mapped = list.map((game) => {
+        const withCreator =
+          sessionCreatedGameIds.has(game.id) && userId != null
+            ? {
+                ...game,
+                createdByUserId: game.createdByUserId ?? userId,
+                isCreator: game.isCreator ?? true,
+              }
+            : game;
+        const readAt = messageReadGeneration.current.get(game.id);
+        const readAtStart = readGenerationAtStart.get(game.id);
+        if (readAt !== undefined && readAt !== readAtStart) {
+          return { ...withCreator, unreadMessageCount: 0 };
+        }
+        return withCreator;
+      });
       setAsyncGames(mapped);
       return mapped;
     } catch {
@@ -669,6 +679,16 @@ export default function HomeScreen() {
       }
     }
   }, [sessionCreatedGameIds]);
+
+  const markGameMessagesRead = useCallback((gameId: number) => {
+    messageReadClock.current += 1;
+    messageReadGeneration.current.set(gameId, messageReadClock.current);
+    setAsyncGames((prev) =>
+      prev.map((game) =>
+        game.id === gameId ? { ...game, unreadMessageCount: 0 } : game,
+      ),
+    );
+  }, []);
 
   // Keep refs for fallback values so refreshOnFocus doesn't need them in its
   // dependency array (which would cause useFocusEffect to re-run on every
@@ -2484,6 +2504,7 @@ export default function HomeScreen() {
       <ConversationModal
         visible={selectedChatGameId !== null}
         onClose={() => setSelectedChatGameId(null)}
+        onMessagesRead={markGameMessagesRead}
         gameId={selectedChatGameId ?? 0}
         gameName={selectedChatGame?.name ?? ''}
         myUserId={currentUser?.id ?? 0}

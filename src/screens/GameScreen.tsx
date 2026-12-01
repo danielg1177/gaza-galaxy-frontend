@@ -3732,6 +3732,7 @@ export default function GameScreen() {
   const [showStrategicMapModal, setShowStrategicMapModal] = useState(false);
   const [showConversationModal, setShowConversationModal] = useState(false);
   const [unreadMessageCount, setUnreadMessageCount] = useState(0);
+  const unreadFetchGeneration = useRef(0);
   const [pendingRequestCount, setPendingRequestCount] = useState(0);
   const [isSavingExit, setIsSavingExit] = useState(false);
   const [isEndingGame, setIsEndingGame] = useState(false);
@@ -4485,21 +4486,33 @@ export default function GameScreen() {
     }, []),
   );
 
+  const handleMessagesRead = useCallback(() => {
+    unreadFetchGeneration.current += 1;
+    setUnreadMessageCount(0);
+  }, []);
+
   useEffect(() => {
     if (asyncGameId == null) {
       setUnreadMessageCount(0);
       return;
     }
 
+    // Opening chat marks the thread read. Skip the count fetch until it closes
+    // so a response that left before the read cursor moved cannot restore the badge.
+    if (showConversationModal) {
+      return;
+    }
+
+    const generationAtStart = unreadFetchGeneration.current;
     let cancelled = false;
     void (async () => {
       try {
         const detail = await getGame(asyncGameId);
-        if (!cancelled) {
+        if (!cancelled && unreadFetchGeneration.current === generationAtStart) {
           setUnreadMessageCount(detail.unreadMessageCount);
         }
       } catch {
-        if (!cancelled) {
+        if (!cancelled && unreadFetchGeneration.current === generationAtStart) {
           setUnreadMessageCount(0);
         }
       }
@@ -8704,6 +8717,7 @@ export default function GameScreen() {
         <ConversationModal
           visible={showConversationModal}
           onClose={() => setShowConversationModal(false)}
+          onMessagesRead={handleMessagesRead}
           gameId={asyncGameId}
           gameName={activeRecord?.name ?? ''}
           myUserId={currentUser?.id ?? 0}

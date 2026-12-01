@@ -289,7 +289,7 @@ export interface GameStore {
   acknowledgeBattleReport: () => void;
   setAiObserverMode: (value: boolean) => void;
   clearAiObserver: () => void;
-  fetchMessages: (gameId: number) => Promise<void>;
+  fetchMessages: (gameId: number) => Promise<boolean>;
   sendMessage: (gameId: number, content: string) => Promise<void>;
   clearMessages: () => void;
   setNotificationBadgeCount: (count: number) => void;
@@ -3157,8 +3157,10 @@ export const useGameStore = create<GameStore>()(
         canSendGameMessages: response.canSend,
         cannotSendGameMessagesReason: response.cannotSendReason,
       });
+      return true;
     } catch {
       set({ isFetchingMessages: false });
+      return false;
     }
   },
 

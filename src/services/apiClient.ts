@@ -52,6 +52,7 @@ async function request<T>(
     method,
     headers,
     body: JSON.stringify(body),
+    cache: 'no-store',
   });
 
   if (response.status === 401) {
