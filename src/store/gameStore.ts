@@ -2356,6 +2356,9 @@ export const useGameStore = create<GameStore>()(
   },
 
   endTurn: () => {
+    if (get().isSubmittingTurn) {
+      return;
+    }
     const record = get().getActiveRecord();
     if (record === null || record.state.status !== 'active') {
       return;
@@ -2573,9 +2576,11 @@ export const useGameStore = create<GameStore>()(
       eliminatedPlayerPendingKnockout: pendingKnockout,
       pendingFarewellPlayerIds: newPendingFarewellIds,
       seededScheduleTurnKey: null,
-      ...(showLock ? { showingLockScreen: true } : {}),
+      ...(showLock || samePlayerPlaysAgain ? { showingLockScreen: true } : {}),
       // For async games start the submission flag in the same atomic update so
       // that the battle-report modal closes before React can paint a stale frame.
+      // A second End Turn while this is set would resolve the follow-up turn and
+      // hand the game to the other human.
       ...(isAsync ? { isSubmittingTurn: true } : {}),
     });
 

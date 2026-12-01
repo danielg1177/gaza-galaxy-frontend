@@ -9597,9 +9597,20 @@ export default function GameScreen() {
           >
             <Text style={styles.lockExitButtonText}>Exit</Text>
           </Pressable>
-          <Pressable style={styles.lockStartButton} onPress={dismissLockScreen}>
+          <Pressable
+            style={[
+              styles.lockStartButton,
+              asyncPlaysAgain && isSubmittingTurn && styles.endTurnButtonDisabled,
+            ]}
+            disabled={asyncPlaysAgain && isSubmittingTurn}
+            onPress={dismissLockScreen}
+          >
             <Text style={styles.lockStartButtonText}>
-              {isViewingFinishedGame ? 'View Final Battle' : 'Start Turn'}
+              {isViewingFinishedGame
+                ? 'View Final Battle'
+                : asyncPlaysAgain && isSubmittingTurn
+                  ? 'Saving turn…'
+                  : 'Start Turn'}
             </Text>
           </Pressable>
         </View>
@@ -9749,7 +9760,7 @@ export default function GameScreen() {
         </View>
       )}
 
-      {isSubmittingTurn && (
+      {isSubmittingTurn && !asyncPlaysAgain && (
         <View style={styles.submittingOverlay} pointerEvents="auto">
           <ActivityIndicator size="large" color={COLORS.accent} />
           <Text style={styles.submittingOverlayText}>Submitting turn…</Text>
