@@ -18,6 +18,7 @@ import LoginScreen from './src/screens/LoginScreen';
 import RegisterScreen from './src/screens/RegisterScreen';
 import RulesScreen from './src/screens/RulesScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
+import { applyAppBadge } from './src/services/appBadge';
 import { setOnUnauthorized } from './src/services/apiClient';
 import { getGame, listInvites } from './src/services/gamesService';
 import {
@@ -71,6 +72,7 @@ export default function App() {
   const currentUser = useAuthStore((s) => s.currentUser);
   const notificationBadgeCount = useGameStore((s) => s.notificationBadgeCount);
   const setNotificationBadgeCount = useGameStore((s) => s.setNotificationBadgeCount);
+  const skipInitialBadgeClear = useRef(true);
   const pendingGameId = useRef<number | null>(null);
   const navigationRef = useNavigationContainerRef<RootStackParamList>();
 
@@ -140,21 +142,19 @@ export default function App() {
   }, [currentUser]);
 
   useEffect(() => {
-    if (currentUser !== null) return;
+    // currentUser is null while the saved session is still loading. Clearing
+    // there wiped a badge the service worker had just set for a push.
+    if (isLoadingAuth || currentUser !== null) return;
     setNotificationBadgeCount(0);
-    if (typeof navigator !== 'undefined' && 'clearAppBadge' in navigator) {
-      navigator.clearAppBadge().catch(() => {});
-    }
-  }, [currentUser, setNotificationBadgeCount]);
+    applyAppBadge(0);
+  }, [currentUser, isLoadingAuth, setNotificationBadgeCount]);
 
   useEffect(() => {
-    if (typeof navigator === 'undefined') return;
-    if (!('setAppBadge' in navigator)) return;
-    if (notificationBadgeCount > 0) {
-      navigator.setAppBadge(notificationBadgeCount).catch(() => {});
-    } else {
-      navigator.clearAppBadge().catch(() => {});
+    if (skipInitialBadgeClear.current) {
+      skipInitialBadgeClear.current = false;
+      return;
     }
+    applyAppBadge(notificationBadgeCount);
   }, [notificationBadgeCount]);
 
   useEffect(() => {

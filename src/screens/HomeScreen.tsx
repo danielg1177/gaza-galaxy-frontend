@@ -13,6 +13,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { applyAppBadge } from '../services/appBadge';
 import { subscribeHomeRefresh } from '../services/homeRefreshEvents';
 import { showAlert, showConfirm } from '../utils/webAlert';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -693,16 +694,18 @@ export default function HomeScreen() {
   // Keep refs for fallback values so refreshOnFocus doesn't need them in its
   // dependency array (which would cause useFocusEffect to re-run on every
   // refresh, creating an infinite loop).
-  const asyncGamesRef = useRef(asyncGames);
-  asyncGamesRef.current = asyncGames;
   const pendingRequestCountRef = useRef(pendingRequestCount);
   pendingRequestCountRef.current = pendingRequestCount;
   const invitesRef = useRef(invites);
   invitesRef.current = invites;
 
+  const badgeRefreshGeneration = useRef(0);
+
   const refreshOnFocus = useCallback(
     (options?: { showLoading?: boolean }) => {
       const showLoading = options?.showLoading ?? false;
+      const generation = badgeRefreshGeneration.current + 1;
+      badgeRefreshGeneration.current = generation;
 
       void (async () => {
         if (showLoading) {
@@ -718,6 +721,8 @@ export default function HomeScreen() {
             listOpenGames().catch(() => null),
           ]);
 
+          if (generation !== badgeRefreshGeneration.current) return;
+
           if (requestsResult !== null) {
             setPendingRequestCount(requestsResult.length);
           }
@@ -728,16 +733,21 @@ export default function HomeScreen() {
             setOpenGameCount(openResult.count);
           }
 
-          const gamesForBadge = gamesResult ?? asyncGamesRef.current;
-          setPendingLobbyCount(gamesForBadge.filter(isPendingOpenLobby).length);
-          const myTurnCount = gamesForBadge.filter((g) => g.isMyTurn).length;
+          if (gamesResult === null) return;
+
+          const myTurnCount = gamesResult.filter((g) => g.isMyTurn).length;
           const friendCount =
             requestsResult !== null ? requestsResult.length : pendingRequestCountRef.current;
           const inviteCount =
             invitesResult !== null ? invitesResult.length : invitesRef.current.length;
-          setNotificationBadgeCount(friendCount + inviteCount + myTurnCount);
+          const badgeCount = friendCount + inviteCount + myTurnCount;
+          setPendingLobbyCount(gamesResult.filter(isPendingOpenLobby).length);
+          setNotificationBadgeCount(badgeCount);
+          // Publish even when the number is unchanged so the service worker
+          // stores it and the next background push adds one on top.
+          applyAppBadge(badgeCount);
         } finally {
-          if (showLoading) {
+          if (showLoading && generation === badgeRefreshGeneration.current) {
             setIsRefreshing(false);
           }
         }
@@ -749,6 +759,11 @@ export default function HomeScreen() {
   const handleManualRefresh = useCallback(() => {
     refreshOnFocus({ showLoading: true });
   }, [refreshOnFocus]);
+
+  // Stay subscribed after leaving the command center. A push that arrives
+  // during a game, including the back-to-back turn screen, still has to
+  // refresh the icon badge.
+  useEffect(() => subscribeHomeRefresh(refreshOnFocus), [refreshOnFocus]);
 
   useFocusEffect(
     useCallback(() => {
@@ -764,12 +779,9 @@ export default function HomeScreen() {
         }
       });
 
-      const unsubscribeHomeRefresh = subscribeHomeRefresh(refreshOnFocus);
-
       return () => {
         clearInterval(intervalId);
         appStateSubscription.remove();
-        unsubscribeHomeRefresh();
       };
     }, [refreshOnFocus]),
   );
